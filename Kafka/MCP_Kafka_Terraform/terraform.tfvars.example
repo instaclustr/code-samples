@@ -1,0 +1,18 @@
+# Copy to terraform.tfvars (git-ignored) and edit.
+# Keep secrets out of this file — pass them via environment variables instead:
+#   export TF_VAR_terraform_key="Instaclustr-Terraform <USERNAME>:<PROVISIONING_API_KEY>"
+#   export TF_VAR_kafka_password="<STRONG_PASSWORD>"
+
+# Client IPv4 CIDRs allowed to reach the MCP gateway (e.g. your public IP + /32).
+# Find your public IP with: curl -s https://checkip.amazonaws.com
+allowed_cidrs = ["203.0.113.10/32"]
+
+# Optional overrides (the defaults work out of the box):
+# name_prefix         = "iot"
+# region              = "US_EAST_1"
+# kafka_username      = "kafka_mcp"
+# topic_name          = "temp"
+# extra_topic_count   = 0            # Set > 0 (e.g. 100) to create temp-001..temp-NNN + 2 tools each
+# virtual_server_name = "iot_virtual_mcp"
+# endpoint_url        = "/iot"
+# use_private_network = true
