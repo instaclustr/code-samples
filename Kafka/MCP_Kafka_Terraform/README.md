@@ -119,6 +119,52 @@ https://<gateway_domain><endpoint_path>
 
 (Confirm the exact URL in the Instaclustr Console under your MCP Gateway cluster's Virtual Servers tab.)
 
+---
+
+## Testing the tools in Cursor
+
+Once `terraform apply` finishes, you can connect Cursor to your MCP Gateway and call `publish_temp` and `get_temp` directly from chat.
+
+1. **Add the server to Cursor's MCP config** — create or edit `.cursor/mcp.json` in your workspace (or `~/.cursor/mcp.json` globally), replacing `<gateway_domain>` and `<endpoint_path>` with the values from `terraform output`:
+
+   ```json
+   {
+     "mcpServers": {
+       "instaclustr-iot-kafka": {
+         "url": "https://<gateway_domain><endpoint_path>"
+       }
+     }
+   }
+   ```
+
+   *(If you configured OIDC authentication on the virtual server, add an `"headers": { "Authorization": "Bearer <TOKEN>" }` block or use Cursor's OAuth flow as appropriate.)*
+
+2. **Verify the tools load** — open **Cursor Settings → Tools & MCP** (or reload the window) and confirm `instaclustr-iot-kafka` shows green with `publish_temp` and `get_temp` listed (plus any `publish_temp_NNN` / `get_temp_NNN` tools if `extra_topic_count > 0`).
+
+3. **Test in Cursor chat** with prompts like:
+   - *"Use `publish_temp` to publish a temperature reading of 22.5 C from sensor `sensor-001` with battery 95%."*
+   - *"Use `get_temp` to read the recent temperature readings from Kafka."* (Note: `get_temp` reads messages published in the last 120 seconds.)
+
+> **Tip:** If you set `extra_topic_count > 0` and only see the original 2 tools in Cursor even though the Instaclustr Console shows more, check the gateway logs for a `conditional policies may have at most 64 entries` reload error (see **Why this was necessary** above).
+
+### Known issues: many tools and context usage
+
+Every MCP client loads each tool's name, description, and input schema into the model's context, usually on every request. This has three practical consequences:
+
+- **Context cost grows with the tool count.** In testing, 62 tools were about 70 KB of `tools/list` output (roughly 1.1 KB per tool). Estimated token cost, at about 4 characters per token (the real count depends on the model's tokeniser):
+  - 2 tools (default): a few hundred tokens.
+  - 100 tools: about 28,000 tokens.
+  - 202 tools (`extra_topic_count = 100`): about 56,000 tokens.
+  - 1,000 tools: about 280,000 tokens.
+- **Client limits vary, and some are undocumented.** Third-party guides report caps such as 100 or 128 tools per request in some clients. We haven't verified these against each vendor's documentation, so check your client's current docs. Some clients defer or search tool definitions rather than loading them all.
+- **Model selection gets worse.** With many near-identical tools (`publish_temp_001`, `publish_temp_002`, ...), the model has to pick between tools that differ only by a number. Descriptions can help, but they still add context.
+
+The gateway returns all tools in one response with no pagination, so a client that caps tool counts may silently drop some. If tools seem to be missing, reduce `extra_topic_count` and check again.
+
+For many topics, a better design is one parameterised tool (for example `get_temperature(topic)`, limited to an allowlist of topics). The gateway doesn't support this yet.
+
+---
+
 ### Clean up
 
 To delete all resources and stop billing:
