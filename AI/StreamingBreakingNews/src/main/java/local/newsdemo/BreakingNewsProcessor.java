@@ -34,6 +34,7 @@ public class BreakingNewsProcessor implements Processor<String, NewsItem, String
 
     private ProcessorContext<String, DetectorOutput> context;
     private VectorWindowStore store;
+    private long maxEventTimeMs = 0L;
 
     public BreakingNewsProcessor(
         EmbeddingService embeddingService,
@@ -67,6 +68,9 @@ public class BreakingNewsProcessor implements Processor<String, NewsItem, String
             return;
         }
         long now = record.timestamp() > 0 ? record.timestamp() : item.publishedAtEpochMs();
+        if (now > maxEventTimeMs) {
+            maxEventTimeMs = now;
+        }
         float[] vec = embeddingService.embed(item.embeddingText());
 
         SearchResult search = store.search(vec, now - windowMs, similarityThreshold, item.articleId());
@@ -206,8 +210,10 @@ public class BreakingNewsProcessor implements Processor<String, NewsItem, String
         ));
     }
 
-    private void evictExpired(long wallClockTs) {
-        store.evictOlderThan(wallClockTs - windowMs);
+    private void evictExpired(long ignoredWallClockTs) {
+        if (maxEventTimeMs > 0) {
+            store.evictOlderThan(maxEventTimeMs - windowMs);
+        }
     }
 
     @Override

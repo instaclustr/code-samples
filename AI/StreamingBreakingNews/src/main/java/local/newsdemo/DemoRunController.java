@@ -78,6 +78,15 @@ final class DemoRunController {
         if (isGeneratorAlive()) {
             throw new IllegalStateException("A run is already in progress");
         }
+        List<BackendHealthChecker.BackendHealth> failures =
+            BackendHealthChecker.checkRequiredFailures(selectedBackend);
+        if (!failures.isEmpty()) {
+            String summary = failures.stream()
+                .map(h -> h.label() + ": " + h.detail())
+                .reduce((a, b) -> a + "; " + b)
+                .orElse("");
+            throw new IllegalStateException("Cannot start run — backend not ready: " + summary);
+        }
         Files.createDirectories(logDir);
         ensureDetectorsRunning();
 
@@ -174,7 +183,7 @@ final class DemoRunController {
             throw new IllegalStateException("Stop the current run before changing the vector backend");
         }
         String norm = backend == null ? "" : backend.trim().toLowerCase();
-        if (!Set.of("rocksdb", "qdrant", "pgvector", "all").contains(norm)) {
+        if (!Set.of("rocksdb", "qdrant", "pgvector", "opensearch", "all").contains(norm)) {
             throw new IllegalArgumentException("Unknown backend: " + backend);
         }
         if (!norm.equals(selectedBackend)) {
@@ -224,7 +233,7 @@ final class DemoRunController {
 
     /** Ensures the required detectors for {@code selectedBackend} are RUNNING, launching fresh ones if needed. */
     private void ensureDetectorsRunning() throws IOException, InterruptedException {
-        int needed = "all".equals(selectedBackend) ? 3 : 2;
+        int needed = "all".equals(selectedBackend) ? 4 : 2;
         if (selectedBackend.equals(runningBackend) && countStreamsProcesses() >= needed) {
             LOG.info("Kafka Streams detectors for '{}' already running; reusing them", selectedBackend);
             return;
@@ -234,13 +243,15 @@ final class DemoRunController {
         List<Path> logs = new ArrayList<>();
 
         if ("all".equals(selectedBackend)) {
-            LOG.info("Starting all 3 vector-search detectors side-by-side (RocksDB + Qdrant + pgvector)");
+            LOG.info("Starting all 4 vector-search detectors side-by-side (RocksDB + Qdrant + pgvector + OpenSearch)");
             logs.add(launchDetector(ts, "rocksdb", "ai-news-rocksdb-" + ts,
                 NewsCategories.BREAKING_TOPIC, NewsCategories.DETECTOR_TRACE_TOPIC, true, false));
             logs.add(launchDetector(ts, "qdrant", "ai-news-qdrant-" + ts,
                 NewsCategories.BREAKING_QDRANT_TOPIC, NewsCategories.DETECTOR_TRACE_QDRANT_TOPIC, false, false));
             logs.add(launchDetector(ts, "pgvector", "ai-news-pgvector-" + ts,
                 NewsCategories.BREAKING_PGVECTOR_TOPIC, NewsCategories.DETECTOR_TRACE_PGVECTOR_TOPIC, false, false));
+            logs.add(launchDetector(ts, "opensearch", "ai-news-opensearch-" + ts,
+                NewsCategories.BREAKING_OPENSEARCH_TOPIC, NewsCategories.DETECTOR_TRACE_OPENSEARCH_TOPIC, false, false));
         } else {
             LOG.info("Starting Kafka Streams detectors on '{}' (vector-only + vector + LLM)", selectedBackend);
             logs.add(launchDetector(ts, selectedBackend, "ai-news-breaking-detector-" + ts,
@@ -322,6 +333,8 @@ final class DemoRunController {
             NewsCategories.DETECTOR_TRACE_QDRANT_TOPIC,
             NewsCategories.BREAKING_PGVECTOR_TOPIC,
             NewsCategories.DETECTOR_TRACE_PGVECTOR_TOPIC,
+            NewsCategories.BREAKING_OPENSEARCH_TOPIC,
+            NewsCategories.DETECTOR_TRACE_OPENSEARCH_TOPIC,
             NewsCategories.RUN_STATUS_TOPIC
         ));
         for (String cat : NewsCategories.ALL) {

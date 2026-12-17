@@ -70,6 +70,22 @@ class NewsRoutingTopologyTest {
         }
     }
 
+    /** Same scenario, same assertions, against OpenSearch (e.g. Instaclustr managed OpenSearch). Runs only when OPENSEARCH_URL is set. */
+    @Test
+    @EnabledIfEnvironmentVariable(named = "OPENSEARCH_URL", matches = ".+")
+    void sameScenarioPassesOnOpenSearchBackend() {
+        String url = System.getenv("OPENSEARCH_URL");
+        String user = System.getenv().getOrDefault("OPENSEARCH_USER", "");
+        String password = System.getenv().getOrDefault("OPENSEARCH_PASSWORD", "");
+        String index = "test-" + UUID.randomUUID().toString().replace("-", "").substring(0, 16);
+        OpenSearchVectorWindowStore cleanup = new OpenSearchVectorWindowStore(url, user, password, index, 1);
+        try {
+            runVolcanoScenario(VectorStoreFactory.opensearch(url, user, password, index, 50));
+        } finally {
+            cleanup.dropIndex();
+        }
+    }
+
     private static void runVolcanoScenario(VectorStoreFactory vectorStore) {
         Topology topology = NewsRoutingTopology.build(
             FAKE_EMBEDDER, 120_000L, 0.80, 3,

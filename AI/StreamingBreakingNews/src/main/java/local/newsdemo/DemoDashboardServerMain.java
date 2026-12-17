@@ -54,10 +54,12 @@ public final class DemoDashboardServerMain {
     private final Map<String, DetectorDecision> decisionsLlm = new LinkedHashMap<>();
     private final Map<String, DetectorDecision> decisionsQdrant = new LinkedHashMap<>();
     private final Map<String, DetectorDecision> decisionsPgvector = new LinkedHashMap<>();
+    private final Map<String, DetectorDecision> decisionsOpenSearch = new LinkedHashMap<>();
     private final Map<String, BreakingNewsAlert> breakingAlerts = new LinkedHashMap<>();
     private final Map<String, BreakingNewsAlert> breakingLlmAlerts = new LinkedHashMap<>();
     private final Map<String, BreakingNewsAlert> breakingQdrantAlerts = new LinkedHashMap<>();
     private final Map<String, BreakingNewsAlert> breakingPgvectorAlerts = new LinkedHashMap<>();
+    private final Map<String, BreakingNewsAlert> breakingOpenSearchAlerts = new LinkedHashMap<>();
     private final Map<String, List<String>> routedByCategory = new LinkedHashMap<>();
     private final Map<String, Set<String>> categoriesByArticle = new LinkedHashMap<>();
     private RunStatusEvent runStatus = null;
@@ -95,6 +97,7 @@ public final class DemoDashboardServerMain {
         server.createContext("/lanes.js", ex -> serveStatic(ex, "web/lanes.js", "application/javascript; charset=utf-8"));
         server.createContext("/styles.css", ex -> serveStatic(ex, "web/styles.css", "text/css; charset=utf-8"));
         server.createContext("/api/state", this::handleState);
+        server.createContext("/api/backends/health", this::handleBackendsHealth);
         server.createContext("/api/clear", this::handleClear);
         server.createContext("/api/run/start", ex -> handleRunCommand(ex, "start"));
         server.createContext("/api/run/pause", ex -> handleRunCommand(ex, "pause"));
@@ -144,22 +147,26 @@ public final class DemoDashboardServerMain {
             payload.put("vectorBackend", Map.of(
                 "id", backendId,
                 "label", VectorStoreFactory.backendLabel(backendId)));
+            payload.put("backendHealth", BackendHealthChecker.checkAll());
             payload.put("articles", new ArrayList<>(articles.values()));
             payload.put("groundTruth", new LinkedHashMap<>(groundTruth));
             payload.put("decisions", new LinkedHashMap<>(decisions));
             payload.put("decisionsLlm", new LinkedHashMap<>(decisionsLlm));
             payload.put("decisionsQdrant", new LinkedHashMap<>(decisionsQdrant));
             payload.put("decisionsPgvector", new LinkedHashMap<>(decisionsPgvector));
+            payload.put("decisionsOpenSearch", new LinkedHashMap<>(decisionsOpenSearch));
             payload.put("breakingAlerts", new LinkedHashMap<>(breakingAlerts));
             payload.put("breakingLlmAlerts", new LinkedHashMap<>(breakingLlmAlerts));
             payload.put("breakingQdrantAlerts", new LinkedHashMap<>(breakingQdrantAlerts));
             payload.put("breakingPgvectorAlerts", new LinkedHashMap<>(breakingPgvectorAlerts));
+            payload.put("breakingOpenSearchAlerts", new LinkedHashMap<>(breakingOpenSearchAlerts));
             payload.put("routedByCategory", deepCopyCategoryMap());
             payload.put("categoriesByArticle", deepCopyArticleCategories());
             payload.put("metrics", computeMetricsLocked(breakingAlerts));
             payload.put("metricsLlm", computeMetricsLocked(breakingLlmAlerts));
             payload.put("metricsQdrant", computeMetricsLocked(breakingQdrantAlerts));
             payload.put("metricsPgvector", computeMetricsLocked(breakingPgvectorAlerts));
+            payload.put("metricsOpenSearch", computeMetricsLocked(breakingOpenSearchAlerts));
             payload.put("runStatus", runStatus);
             json = MAPPER.writeValueAsBytes(payload);
         }
@@ -169,6 +176,10 @@ public final class DemoDashboardServerMain {
         ex.sendResponseHeaders(200, json.length);
         ex.getResponseBody().write(json);
         ex.close();
+    }
+
+    private void handleBackendsHealth(HttpExchange ex) throws IOException {
+        sendJson(ex, 200, BackendHealthChecker.checkAll());
     }
 
     private void handleClear(HttpExchange ex) throws IOException {
@@ -194,10 +205,12 @@ public final class DemoDashboardServerMain {
             decisionsLlm.clear();
             decisionsQdrant.clear();
             decisionsPgvector.clear();
+            decisionsOpenSearch.clear();
             breakingAlerts.clear();
             breakingLlmAlerts.clear();
             breakingQdrantAlerts.clear();
             breakingPgvectorAlerts.clear();
+            breakingOpenSearchAlerts.clear();
             categoriesByArticle.clear();
             runStatus = null;
             for (List<String> list : routedByCategory.values()) {
@@ -367,6 +380,8 @@ public final class DemoDashboardServerMain {
         topics.add(NewsCategories.DETECTOR_TRACE_QDRANT_TOPIC);
         topics.add(NewsCategories.BREAKING_PGVECTOR_TOPIC);
         topics.add(NewsCategories.DETECTOR_TRACE_PGVECTOR_TOPIC);
+        topics.add(NewsCategories.BREAKING_OPENSEARCH_TOPIC);
+        topics.add(NewsCategories.DETECTOR_TRACE_OPENSEARCH_TOPIC);
         topics.add(NewsCategories.RUN_STATUS_TOPIC);
         for (String cat : NewsCategories.ALL) {
             topics.add(NewsCategories.topicFor(cat));
@@ -425,6 +440,12 @@ public final class DemoDashboardServerMain {
                                 decisionsPgvector.put(decision.articleId(), decision);
                             }
                             broadcast("decisionPgvector", decision);
+                        } else if (NewsCategories.DETECTOR_TRACE_OPENSEARCH_TOPIC.equals(topic)) {
+                            DetectorDecision decision = MAPPER.readValue(rec.value(), DetectorDecision.class);
+                            synchronized (stateLock) {
+                                decisionsOpenSearch.put(decision.articleId(), decision);
+                            }
+                            broadcast("decisionOpenSearch", decision);
                         } else if (NewsCategories.BREAKING_TOPIC.equals(topic)) {
                             BreakingNewsAlert alert = MAPPER.readValue(rec.value(), BreakingNewsAlert.class);
                             synchronized (stateLock) {
@@ -452,6 +473,13 @@ public final class DemoDashboardServerMain {
                                 breakingPgvectorAlerts.putIfAbsent(alert.articleId(), alert);
                             }
                             broadcast("breakingPgvector", alert);
+                            metricsDirty = true;
+                        } else if (NewsCategories.BREAKING_OPENSEARCH_TOPIC.equals(topic)) {
+                            BreakingNewsAlert alert = MAPPER.readValue(rec.value(), BreakingNewsAlert.class);
+                            synchronized (stateLock) {
+                                breakingOpenSearchAlerts.putIfAbsent(alert.articleId(), alert);
+                            }
+                            broadcast("breakingOpenSearch", alert);
                             metricsDirty = true;
                         } else if (topic.startsWith(NewsCategories.CATEGORY_TOPIC_PREFIX)) {
                             String cat = topic.substring(NewsCategories.CATEGORY_TOPIC_PREFIX.length());
@@ -482,16 +510,19 @@ public final class DemoDashboardServerMain {
                     Map<String, Object> metricsLlm;
                     Map<String, Object> metricsQdrant;
                     Map<String, Object> metricsPgvector;
+                    Map<String, Object> metricsOpenSearch;
                     synchronized (stateLock) {
                         metrics = computeMetricsLocked(breakingAlerts);
                         metricsLlm = computeMetricsLocked(breakingLlmAlerts);
                         metricsQdrant = computeMetricsLocked(breakingQdrantAlerts);
                         metricsPgvector = computeMetricsLocked(breakingPgvectorAlerts);
+                        metricsOpenSearch = computeMetricsLocked(breakingOpenSearchAlerts);
                     }
                     broadcast("metrics", metrics);
                     broadcast("metricsLlm", metricsLlm);
                     broadcast("metricsQdrant", metricsQdrant);
                     broadcast("metricsPgvector", metricsPgvector);
+                    broadcast("metricsOpenSearch", metricsOpenSearch);
                 }
             }
         }

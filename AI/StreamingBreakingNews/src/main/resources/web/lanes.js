@@ -9,16 +9,20 @@ const state = {
   decisionsLlm: new Map(),
   decisionsQdrant: new Map(),
   decisionsPgvector: new Map(),
+  decisionsOpenSearch: new Map(),
   breakingAlerts: new Map(),
   breakingLlmAlerts: new Map(),
   breakingQdrantAlerts: new Map(),
   breakingPgvectorAlerts: new Map(),
+  breakingOpenSearchAlerts: new Map(),
   categoriesByArticle: new Map(),
   metrics: null,
   metricsLlm: null,
   metricsQdrant: null,
   metricsPgvector: null,
+  metricsOpenSearch: null,
   vectorBackend: null,
+  backendHealth: null,
   runStatus: null,
   // Keyed DOM elements so cards move smoothly between lanes without rebuilding
   tokenEls: new Map(),
@@ -61,6 +65,7 @@ function activeDecisions() {
   if (state.mode === "llm") return state.decisionsLlm;
   if (state.mode === "qdrant") return state.decisionsQdrant;
   if (state.mode === "pgvector") return state.decisionsPgvector;
+  if (state.mode === "opensearch") return state.decisionsOpenSearch;
   return state.decisions;
 }
 
@@ -68,6 +73,7 @@ function activeBreaking() {
   if (state.mode === "llm") return state.breakingLlmAlerts;
   if (state.mode === "qdrant") return state.breakingQdrantAlerts;
   if (state.mode === "pgvector") return state.breakingPgvectorAlerts;
+  if (state.mode === "opensearch") return state.breakingOpenSearchAlerts;
   return state.breakingAlerts;
 }
 
@@ -75,6 +81,7 @@ function activeMetrics() {
   if (state.mode === "llm") return state.metricsLlm;
   if (state.mode === "qdrant") return state.metricsQdrant;
   if (state.mode === "pgvector") return state.metricsPgvector;
+  if (state.mode === "opensearch") return state.metricsOpenSearch;
   return state.metrics;
 }
 
@@ -143,22 +150,26 @@ function renderMetrics() {
   const l = state.metricsLlm;
   const q = state.metricsQdrant;
   const p = state.metricsPgvector;
+  const o = state.metricsOpenSearch;
   const topicNames = {
     vector: "news-breaking",
     llm: "news-breaking-llm",
     qdrant: "news-breaking-qdrant",
     pgvector: "news-breaking-pgvector",
+    opensearch: "news-breaking-opensearch",
   };
   els.breakingPill.textContent = topicNames[state.mode] || "news-breaking";
 
   const hasSideBySide = (state.vectorBackend?.id === "all")
     || state.decisionsQdrant.size > 0
-    || state.decisionsPgvector.size > 0;
+    || state.decisionsPgvector.size > 0
+    || state.decisionsOpenSearch.size > 0;
   if (hasSideBySide) {
     const rTxt = v ? fmtPct(v.f1) : "—";
     const qTxt = q ? fmtPct(q.f1) : "—";
     const pTxt = p ? fmtPct(p.f1) : "—";
-    els.kpiLlmAb.textContent = `RocksDB ${rTxt} · Qdrant ${qTxt} · pgvec ${pTxt}`;
+    const oTxt = o ? fmtPct(o.f1) : "—";
+    els.kpiLlmAb.textContent = `RocksDB ${rTxt} · Qdrant ${qTxt} · pgvec ${pTxt} · OS ${oTxt}`;
   } else if (v && l && l.articlesSeen > 0 && (v.tp + v.fp + l.tp + l.fp) > 0) {
     els.kpiLlmAb.textContent = `Vector F1 ${fmtPct(v.f1)} · LLM F1 ${fmtPct(l.f1)}`;
   } else {
@@ -347,20 +358,118 @@ function renderInspector() {
   `;
 }
 
+// Detector views depend on the backend: single-backend runs write only news-breaking / news-breaking-llm,
+// and All 4 writes one breaking topic per backend (with no LLM detector).
+const DETECTOR_VIEW_OPTIONS = {
+  single: [
+    { value: "vector", label: "Primary (news-breaking)" },
+    { value: "llm", label: "Vector + LLM verify (news-breaking-llm)" },
+  ],
+  all: [
+    { value: "vector", label: "RocksDB (news-breaking)" },
+    { value: "qdrant", label: "Qdrant (news-breaking-qdrant)" },
+    { value: "pgvector", label: "pgvector (news-breaking-pgvector)" },
+    { value: "opensearch", label: "OpenSearch (news-breaking-opensearch)" },
+  ],
+};
+
+// Rebuilds the Detector view dropdown so only views with data for the active backend can be chosen.
+function syncDetectorViewOptions() {
+  const backend = state.vectorBackend?.id || els.backendSelect?.value || "rocksdb";
+  const options = backend === "all" ? DETECTOR_VIEW_OPTIONS.all : DETECTOR_VIEW_OPTIONS.single;
+  if (!options.some((o) => o.value === state.mode)) state.mode = "vector";
+  els.modeSelect.innerHTML = "";
+  for (const o of options) {
+    const opt = document.createElement("option");
+    opt.value = o.value;
+    opt.textContent = o.label;
+    els.modeSelect.appendChild(opt);
+  }
+  els.modeSelect.value = state.mode;
+}
+
 // Shows which window storage/search backend the detectors are using (from /api/state).
 function applyVectorBackend(info) {
   if (!info) return;
   state.vectorBackend = info;
-  els.backendPill.textContent = `Vector store: ${info.label}`;
-  els.backendPill.title = `Window storage and similarity search backend (VECTOR_BACKEND=${info.id})`;
   els.tracePill.textContent = `news.<category> + ${info.label} window`;
   if (els.backendSelect) els.backendSelect.value = info.id;
+  syncDetectorViewOptions();
+  renderBackendHealth();
+}
+
+function applyBackendHealth(health) {
+  if (!health) return;
+  state.backendHealth = health;
+  renderBackendHealth();
+}
+
+function renderBackendHealth() {
+  const info = state.vectorBackend;
+  const health = state.backendHealth;
+  if (!info) return;
+
+  if (els.backendSelect && health) {
+    const ids = ["rocksdb", "qdrant", "pgvector", "opensearch"];
+    const baseLabels = {
+      rocksdb: "RocksDB (exact)",
+      qdrant: "Qdrant",
+      pgvector: "PostgreSQL + pgvector",
+      opensearch: "OpenSearch",
+    };
+    let okCount = 0;
+    for (const id of ids) {
+      const h = health[id];
+      if (h?.ok) okCount++;
+      const opt = els.backendSelect.querySelector(`option[value="${id}"]`);
+      if (opt && h) opt.textContent = `${baseLabels[id]} ${h.ok ? "✓" : "✗ (down)"}`;
+    }
+    const allOpt = els.backendSelect.querySelector('option[value="all"]');
+    if (allOpt) allOpt.textContent = `All 4 (side-by-side) — ${okCount}/4 ready`;
+  }
+
+  els.backendPill.classList.remove("health-ok", "health-down");
+  if (!health) {
+    els.backendPill.textContent = `Vector store: ${info.label}`;
+    els.backendPill.title = `Window storage and similarity search backend (VECTOR_BACKEND=${info.id})`;
+    return;
+  }
+
+  const required = info.id === "all" ? ["rocksdb", "qdrant", "pgvector", "opensearch"] : [info.id];
+  const failing = required.map((id) => health[id]).filter((h) => h && !h.ok);
+  const allLines = ["rocksdb", "qdrant", "pgvector", "opensearch"]
+    .map((id) => health[id])
+    .filter(Boolean)
+    .map((h) => `${h.ok ? "✓" : "✗"} ${h.label}: ${h.detail}`)
+    .join("\n");
+
+  if (failing.length === 0) {
+    els.backendPill.classList.add("health-ok");
+    els.backendPill.textContent = `● Vector store: ${info.label}`;
+  } else {
+    els.backendPill.classList.add("health-down");
+    const names = failing.map((h) => h.label).join(", ");
+    els.backendPill.textContent = `● Vector store: ${info.label} (${names} down)`;
+  }
+  els.backendPill.title = `${allLines}\n\nClick to re-check backend health`;
+}
+
+async function refreshBackendHealth() {
+  try {
+    const res = await fetch("/api/backends/health");
+    if (res.ok) applyBackendHealth(await res.json());
+  } catch { /* ignore */ }
+}
+
+if (els.backendPill) {
+  els.backendPill.addEventListener("click", refreshBackendHealth);
 }
 
 async function loadInitialState() {
   const res = await fetch("/api/state");
   const data = await res.json();
   applyVectorBackend(data.vectorBackend);
+  applyBackendHealth(data.backendHealth);
 
   state.articles.clear();
   (data.articles || []).forEach((a) => state.articles.set(a.articleId, a));
@@ -380,6 +489,9 @@ async function loadInitialState() {
   state.decisionsPgvector.clear();
   Object.values(data.decisionsPgvector || {}).forEach((d) => state.decisionsPgvector.set(d.articleId, d));
 
+  state.decisionsOpenSearch.clear();
+  Object.values(data.decisionsOpenSearch || {}).forEach((d) => state.decisionsOpenSearch.set(d.articleId, d));
+
   state.breakingAlerts.clear();
   Object.values(data.breakingAlerts || {}).forEach((a) => state.breakingAlerts.set(a.articleId, a));
 
@@ -392,6 +504,9 @@ async function loadInitialState() {
   state.breakingPgvectorAlerts.clear();
   Object.values(data.breakingPgvectorAlerts || {}).forEach((a) => state.breakingPgvectorAlerts.set(a.articleId, a));
 
+  state.breakingOpenSearchAlerts.clear();
+  Object.values(data.breakingOpenSearchAlerts || {}).forEach((a) => state.breakingOpenSearchAlerts.set(a.articleId, a));
+
   state.categoriesByArticle.clear();
   Object.entries(data.categoriesByArticle || {}).forEach(([id, cats]) => {
     state.categoriesByArticle.set(id, [...cats]);
@@ -401,6 +516,7 @@ async function loadInitialState() {
   state.metricsLlm = data.metricsLlm || null;
   state.metricsQdrant = data.metricsQdrant || null;
   state.metricsPgvector = data.metricsPgvector || null;
+  state.metricsOpenSearch = data.metricsOpenSearch || null;
   state.runStatus = data.runStatus || null;
 
   renderRunStatus();
@@ -488,6 +604,13 @@ function connectSse() {
     renderMetrics();
   });
 
+  es.addEventListener("decisionOpenSearch", (e) => {
+    const d = JSON.parse(e.data);
+    state.decisionsOpenSearch.set(d.articleId, d);
+    if (state.mode === "opensearch") upsertToken(d.articleId, true);
+    renderMetrics();
+  });
+
   es.addEventListener("breakingQdrant", (e) => {
     const a = JSON.parse(e.data);
     state.breakingQdrantAlerts.set(a.articleId, a);
@@ -500,6 +623,12 @@ function connectSse() {
     if (state.mode === "pgvector") upsertToken(a.articleId, true);
   });
 
+  es.addEventListener("breakingOpenSearch", (e) => {
+    const a = JSON.parse(e.data);
+    state.breakingOpenSearchAlerts.set(a.articleId, a);
+    if (state.mode === "opensearch") upsertToken(a.articleId, true);
+  });
+
   es.addEventListener("metricsQdrant", (e) => {
     state.metricsQdrant = JSON.parse(e.data);
     renderMetrics();
@@ -510,9 +639,15 @@ function connectSse() {
     renderMetrics();
   });
 
+  es.addEventListener("metricsOpenSearch", (e) => {
+    state.metricsOpenSearch = JSON.parse(e.data);
+    renderMetrics();
+  });
+
   es.addEventListener("backendChanged", (e) => {
     applyVectorBackend(JSON.parse(e.data));
     renderMetrics();
+    refreshAllTokens(false);
   });
 
   es.addEventListener("runStatus", (e) => {
@@ -527,10 +662,12 @@ function connectSse() {
     state.decisionsLlm.clear();
     state.decisionsQdrant.clear();
     state.decisionsPgvector.clear();
+    state.decisionsOpenSearch.clear();
     state.breakingAlerts.clear();
     state.breakingLlmAlerts.clear();
     state.breakingQdrantAlerts.clear();
     state.breakingPgvectorAlerts.clear();
+    state.breakingOpenSearchAlerts.clear();
     state.categoriesByArticle.clear();
     state.tokenEls.clear();
     state.tokenStage.clear();
@@ -541,6 +678,7 @@ function connectSse() {
     state.metricsLlm = null;
     state.metricsQdrant = null;
     state.metricsPgvector = null;
+    state.metricsOpenSearch = null;
     state.runStatus = null;
     state.selectedArticleId = null;
     els.laneGenerated.innerHTML = "";
@@ -607,6 +745,7 @@ els.backendSelect.addEventListener("change", async (e) => {
     } else {
       applyVectorBackend(data);
       renderMetrics();
+      refreshAllTokens(false);
     }
   } catch (err) {
     alert(`Failed to switch backend: ${err}`);

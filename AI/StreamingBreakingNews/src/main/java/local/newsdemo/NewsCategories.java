@@ -19,6 +19,8 @@ public final class NewsCategories {
     public static final String DETECTOR_TRACE_QDRANT_TOPIC = "news-detector-trace-qdrant";
     public static final String BREAKING_PGVECTOR_TOPIC = "news-breaking-pgvector";
     public static final String DETECTOR_TRACE_PGVECTOR_TOPIC = "news-detector-trace-pgvector";
+    public static final String BREAKING_OPENSEARCH_TOPIC = "news-breaking-opensearch";
+    public static final String DETECTOR_TRACE_OPENSEARCH_TOPIC = "news-detector-trace-opensearch";
     public static final String RUN_STATUS_TOPIC = "news-run-status";
     public static final String CATEGORY_TOPIC_PREFIX = "news.";
 

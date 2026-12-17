@@ -31,7 +31,8 @@
           <option value="rocksdb">RocksDB (exact)</option>
           <option value="qdrant">Qdrant</option>
           <option value="pgvector">PostgreSQL + pgvector</option>
-          <option value="all">All 3 (side-by-side)</option>
+          <option value="opensearch">OpenSearch</option>
+          <option value="all">All 4 (side-by-side)</option>
         </select>
       </label>
       <label class="toggle" title="Choose which detector's decisions and breaking alerts the columns show. All active detectors are scored in the KPI bar.">
@@ -41,6 +42,7 @@
           <option value="llm">Vector + LLM verify (news-breaking-llm)</option>
           <option value="qdrant">Qdrant (news-breaking-qdrant)</option>
           <option value="pgvector">pgvector (news-breaking-pgvector)</option>
+          <option value="opensearch">OpenSearch (news-breaking-opensearch)</option>
         </select>
       </label>
       <label class="toggle" title="Ground truth lives on a separate Kafka topic (news-ground-truth) that the detector never reads.">

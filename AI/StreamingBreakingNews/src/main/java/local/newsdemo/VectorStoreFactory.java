@@ -86,7 +86,28 @@ public interface VectorStoreFactory {
         };
     }
 
-    /** Id of the configured backend ({@code rocksdb}, {@code qdrant} or {@code pgvector}), from {@code VECTOR_BACKEND}. */
+    static VectorStoreFactory opensearch(
+        String baseUrl, String username, String password, String index, int candidateLimit
+    ) {
+        return new VectorStoreFactory() {
+            @Override
+            public VectorWindowStore create(ProcessorContext<?, ?> context) {
+                return new OpenSearchVectorWindowStore(baseUrl, username, password, index, candidateLimit);
+            }
+
+            @Override
+            public boolean needsKafkaStateStore() {
+                return false;
+            }
+
+            @Override
+            public String name() {
+                return "opensearch (" + baseUrl + ", index " + index + ")";
+            }
+        };
+    }
+
+    /** Id of the configured backend ({@code rocksdb}, {@code qdrant}, {@code pgvector} or {@code opensearch}). */
     static String backendId() {
         return env("VECTOR_BACKEND", "rocksdb").toLowerCase(Locale.ROOT);
     }
@@ -97,7 +118,8 @@ public interface VectorStoreFactory {
             case "rocksdb" -> "RocksDB (exact)";
             case "qdrant" -> "Qdrant";
             case "pgvector" -> "PostgreSQL + pgvector";
-            case "all" -> "All 3 (RocksDB + Qdrant + pgvector)";
+            case "opensearch" -> "OpenSearch";
+            case "all" -> "All 4 (RocksDB + Qdrant + pgvector + OpenSearch)";
             default -> id;
         };
     }
@@ -106,6 +128,7 @@ public interface VectorStoreFactory {
     static VectorStoreFactory fromEnv(String appId) {
         String backend = env("VECTOR_BACKEND", "rocksdb").toLowerCase(Locale.ROOT);
         String safeAppId = appId.replaceAll("[^A-Za-z0-9_]", "_");
+        String safeIndexSuffix = appId.toLowerCase(Locale.ROOT).replaceAll("[^a-z0-9-]", "-");
         return switch (backend) {
             case "rocksdb" -> rocksDb();
             case "qdrant" -> qdrant(
@@ -120,8 +143,15 @@ public interface VectorStoreFactory {
                 env("PGVECTOR_TABLE", "news_window_" + safeAppId),
                 Integer.parseInt(env("PGVECTOR_CANDIDATE_LIMIT", "200"))
             );
+            case "opensearch" -> opensearch(
+                env("OPENSEARCH_URL", "https://localhost:9200"),
+                env("OPENSEARCH_USER", ""),
+                env("OPENSEARCH_PASSWORD", ""),
+                env("OPENSEARCH_INDEX", "news-window-" + safeIndexSuffix),
+                Integer.parseInt(env("OPENSEARCH_CANDIDATE_LIMIT", "200"))
+            );
             default -> throw new IllegalArgumentException("Unknown VECTOR_BACKEND '" + backend
-                + "' (expected rocksdb, qdrant, or pgvector)");
+                + "' (expected rocksdb, qdrant, pgvector, or opensearch)");
         };
     }
 

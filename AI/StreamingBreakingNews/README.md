@@ -51,7 +51,7 @@ It demonstrates:
 ### Key Design Choices
 
 - **Embedded Vector Search in Kafka Streams (Option A):**  
-  By default, `BreakingNewsProcessor` embeds each incoming article via Ollama (`/api/embed` using `nomic-embed-text`, falling back to `llama3:latest`) and stores `(NewsItem, float[] embedding, timestamp, emittedAsBreaking)` in a persistent **RocksDB `KeyValueStore`** (`breaking-window-store`). On each new article, it computes exact cosine similarity against all unexpired articles in the sliding window (default `120000` ms = 2 minutes). A wall-clock punctuator evicts expired entries every 10 seconds. The storage and search code sits behind a `VectorWindowStore` interface, so an external vector database can replace RocksDB without changing the detection logic. Qdrant is included as a working example (see [Vector Store Backends](#vector-store-backends)).
+  By default, `BreakingNewsProcessor` embeds each incoming article via Ollama (`/api/embed` using `nomic-embed-text`, falling back to `llama3:latest`) and stores `(NewsItem, float[] embedding, timestamp, emittedAsBreaking)` in a persistent **RocksDB `KeyValueStore`** (`breaking-window-store`). On each new article, it computes exact cosine similarity against all unexpired articles in the sliding window (default `120000` ms = 2 minutes). A 10-second wall-clock punctuator evicts expired entries relative to the highest event time seen so far (`maxEventTimeMs - windowMs`), so search and eviction use the same event-time clock even during replays or consumer lag. The storage and search code sits behind a `VectorWindowStore` interface, so an external vector database can replace RocksDB without changing the detection logic. Qdrant is included as a working example (see [Vector Store Backends](#vector-store-backends)).
 
 - **Retroactive Cluster Promotion (Handling the 1st & 2nd Articles):**  
   A single article cannot be known to be "breaking" in isolation. When the *N*-th similar article arrives (`BREAKING_MIN_CLUSTER_SIZE`, default `3`) with cosine similarity `>= BREAKING_SIMILARITY_THRESHOLD` (default `0.75`), the processor emits a `BreakingNewsAlert` for the current article **and retroactively emits alerts** for the earlier unemitted articles in that cluster, marking them emitted in RocksDB so they are never duplicated.
@@ -77,10 +77,12 @@ It demonstrates:
 | `news-detector-trace` | `NewsStreamsApplication` (Vector-Only) | `DemoDashboardServerMain` | Per-article `DetectorDecision` traces |
 | `news-breaking-llm` | `NewsStreamsApplication` (Vector + LLM) | `DemoDashboardServerMain` | A/B comparison alerts with `BREAKING_LLM_VERIFY=true` |
 | `news-detector-trace-llm` | `NewsStreamsApplication` (Vector + LLM) | `DemoDashboardServerMain` | A/B comparison decision traces with LLM verdicts |
-| `news-breaking-qdrant` | `NewsStreamsApplication` (Qdrant, side-by-side) | `DemoDashboardServerMain` | Breaking alerts from Qdrant in `All 3` side-by-side mode |
-| `news-detector-trace-qdrant` | `NewsStreamsApplication` (Qdrant, side-by-side) | `DemoDashboardServerMain` | Decision traces from Qdrant in `All 3` side-by-side mode |
-| `news-breaking-pgvector` | `NewsStreamsApplication` (pgvector, side-by-side) | `DemoDashboardServerMain` | Breaking alerts from pgvector in `All 3` side-by-side mode |
-| `news-detector-trace-pgvector` | `NewsStreamsApplication` (pgvector, side-by-side) | `DemoDashboardServerMain` | Decision traces from pgvector in `All 3` side-by-side mode |
+| `news-breaking-qdrant` | `NewsStreamsApplication` (Qdrant, side-by-side) | `DemoDashboardServerMain` | Breaking alerts from Qdrant in `All 4` side-by-side mode |
+| `news-detector-trace-qdrant` | `NewsStreamsApplication` (Qdrant, side-by-side) | `DemoDashboardServerMain` | Decision traces from Qdrant in `All 4` side-by-side mode |
+| `news-breaking-pgvector` | `NewsStreamsApplication` (pgvector, side-by-side) | `DemoDashboardServerMain` | Breaking alerts from pgvector in `All 4` side-by-side mode |
+| `news-detector-trace-pgvector` | `NewsStreamsApplication` (pgvector, side-by-side) | `DemoDashboardServerMain` | Decision traces from pgvector in `All 4` side-by-side mode |
+| `news-breaking-opensearch` | `NewsStreamsApplication` (OpenSearch, side-by-side) | `DemoDashboardServerMain` | Breaking alerts from OpenSearch in `All 4` side-by-side mode |
+| `news-detector-trace-opensearch` | `NewsStreamsApplication` (OpenSearch, side-by-side) | `DemoDashboardServerMain` | Decision traces from OpenSearch in `All 4` side-by-side mode |
 | `news-ground-truth` | `NewsGeneratorProducerMain` | `AccuracyEvaluatorMain`, `DemoDashboardServerMain` | `GroundTruthLabel` records (`breaking`, `storyId`, `storySummary`) — never read by detectors |
 | `news-run-status` | `NewsGeneratorProducerMain` | `DemoDashboardServerMain` | `RunStatusEvent` (`RUNNING` / `FINISHED`, expected & published counts) |
 
@@ -272,7 +274,8 @@ With LLM verification off, `OllamaClient.verifyCluster` returns "confirmed" with
 | **RocksDB** (default) | `VECTOR_BACKEND=rocksdb` | Exact cosine similarity over every window entry (brute force) in a Kafka Streams state store | Nothing extra |
 | **Qdrant** | `VECTOR_BACKEND=qdrant` | Qdrant REST API (`/points/query`) over a cosine collection with indexed `eventTimeMs`. Exact on small collections, approximate (HNSW) on large ones; `wait=true` avoids refresh lag | A Qdrant server at `QDRANT_URL` (no Java client library needed) |
 | **PostgreSQL + pgvector** | `VECTOR_BACKEND=pgvector` | Standard JDBC (`org.postgresql:postgresql`) using pgvector's cosine distance operator (`1 - (embedding <=> ?::vector)`) and a B-tree index on `event_time_ms` | PostgreSQL + `pgvector` at `PGVECTOR_JDBC_URL` |
-| **All 3 (side-by-side)** | GUI Backend dropdown → `All 3` | Runs RocksDB, Qdrant, and pgvector simultaneously as 3 independent Kafka Streams apps on the exact same `news-unsorted` stream | Both Qdrant and PostgreSQL + `pgvector` running locally |
+| **OpenSearch** | `VECTOR_BACKEND=opensearch` | OpenSearch REST API (`/_search` with `knn` query + `eventTimeMs` range filter) over a `knn_vector` (`cosinesimil`, Lucene HNSW) index; exact cosine similarity is computed in Java from hit vectors so thresholds match the other backends; `refresh=wait_for` avoids refresh lag | Local OpenSearch (with `opensearch-knn`) or Instaclustr managed OpenSearch at `OPENSEARCH_URL` (no Java client library needed) |
+| **All 4 (side-by-side)** | GUI Backend dropdown → `All 4` | Runs RocksDB, Qdrant, pgvector, and OpenSearch simultaneously as 4 independent Kafka Streams apps on the exact same `news-unsorted` stream | Qdrant, PostgreSQL + `pgvector`, and OpenSearch all running |
 
 **Running Qdrant locally** (native macOS binary on Apple Silicon, no Docker needed):
 
@@ -320,10 +323,47 @@ VECTOR_BACKEND=pgvector java -cp "$DEMO_CP" local.newsdemo.DemoDashboardServerMa
 
 Each detector creates its own `news_window_<STREAMS_APP_ID>` table automatically on the first article (once the embedding dimension is known) and evicts expired rows every 10 seconds.
 
-**Testing all backends.** `mvn test` runs the topology scenario on RocksDB. Set `QDRANT_URL` and/or `PGVECTOR_JDBC_URL` to run the same scenario and assertions on those backends too:
+**Running OpenSearch locally (macOS, Homebrew):**
 
 ```bash
-QDRANT_URL=http://localhost:6333 PGVECTOR_JDBC_URL=jdbc:postgresql://localhost:5432/newsdemo mvn test
+brew install opensearch
+
+# Homebrew's core bottle does not bundle opensearch-knn; install the matching version from Maven Central:
+/opt/homebrew/opt/opensearch/bin/opensearch-plugin install --batch \
+  https://repo1.maven.org/maven2/org/opensearch/plugin/opensearch-knn/3.10.1.0/opensearch-knn-3.10.1.0.zip
+
+brew services start opensearch
+curl http://localhost:9200                                            # confirms OpenSearch is up
+```
+
+Then start the dashboard (or Streams detectors) with `OPENSEARCH_URL=http://localhost:9200` (local Homebrew OpenSearch serves plain HTTP, whereas the default `OPENSEARCH_URL` is `https://localhost:9200`):
+
+```bash
+VECTOR_BACKEND=opensearch OPENSEARCH_URL=http://localhost:9200 \
+  java -cp "$DEMO_CP" local.newsdemo.DemoDashboardServerMain
+```
+
+**Using Instaclustr Managed OpenSearch:**
+
+Instaclustr managed OpenSearch serves HTTPS on port `9200` with HTTP Basic Auth and includes the `opensearch-knn` plugin out of the box. Allowlist your machine's public IP in the Instaclustr cluster firewall, then pass `OPENSEARCH_URL`, `OPENSEARCH_USER`, and `OPENSEARCH_PASSWORD`:
+
+```bash
+VECTOR_BACKEND=opensearch \
+OPENSEARCH_URL=https://<your-cluster-host>:9200 \
+OPENSEARCH_USER=<user> \
+OPENSEARCH_PASSWORD=<password> \
+  java -cp "$DEMO_CP" local.newsdemo.DemoDashboardServerMain
+```
+
+Each detector creates its own lowercase `news-window-<STREAMS_APP_ID>` k-NN index automatically on the first article, waits for refresh on writes (`refresh=wait_for`), and evicts expired documents every 10 seconds via `_delete_by_query`.
+
+**Testing all backends.** `mvn test` runs the topology scenario on RocksDB. Set `QDRANT_URL`, `PGVECTOR_JDBC_URL`, and/or `OPENSEARCH_URL` to run the same scenario and assertions on those backends too:
+
+```bash
+QDRANT_URL=http://localhost:6333 \
+PGVECTOR_JDBC_URL=jdbc:postgresql://localhost:5432/newsdemo \
+OPENSEARCH_URL=http://localhost:9200 \
+  mvn test
 ```
 
 ## Web GUI Guide
@@ -339,11 +379,16 @@ Both views share the same backend state, the same run-status pill, the Detector 
 
 ### Switching Backends & Side-by-Side Comparison in the Web GUI
 
-Both views (`/` and `/lanes`) include a **Backend** dropdown in the top bar (`POST /api/backend`) with **RocksDB (exact)**, **Qdrant**, **PostgreSQL + pgvector**, and **All 3 (side-by-side)**:
+Both views (`/` and `/lanes`) include a **Backend** dropdown in the top bar (`POST /api/backend`) with **RocksDB (exact)**, **Qdrant**, **PostgreSQL + pgvector**, **OpenSearch**, and **All 4 (side-by-side)**:
 
 - Switching backends stops any warm detectors so the next **▶ Start** launches the newly selected backend(s), and broadcasts `backendChanged` via SSE to update the header badge and labels across all open tabs.
 - The dropdown is disabled while a run is active.
-- In **All 3 (side-by-side)** mode, **▶ Start** launches 3 Kafka Streams detectors on the same `news-unsorted` stream (`news-breaking` for RocksDB, `news-breaking-qdrant` for Qdrant, `news-breaking-pgvector` for pgvector). The KPI comparison card automatically switches to show **RocksDB · Qdrant · pgvec** F1 scores side by side, and the **Detector view** dropdown lets you inspect any backend's decisions and alerts.
+- The **Detector view** dropdown follows the Backend, so it only offers views that have data for the selected backend. In single-backend mode (RocksDB, Qdrant, pgvector or OpenSearch) it offers **Primary (`news-breaking`)** and **Vector + LLM verify (`news-breaking-llm`)**. In **All 4 (side-by-side)** mode it offers **RocksDB (`news-breaking`)**, **Qdrant**, **pgvector** and **OpenSearch**, and the LLM verifier is not offered because the side-by-side run doesn't start an LLM detector. Changing the backend rebuilds the dropdown, and if the current view isn't valid for the new backend it falls back to the primary view. This matters because a view with no matching run shows stories in the Generated column only, since nothing writes to its breaking topic.
+- In **All 4 (side-by-side)** mode, **▶ Start** launches 4 Kafka Streams detectors on the same `news-unsorted` stream (`news-breaking` for RocksDB, `news-breaking-qdrant` for Qdrant, `news-breaking-pgvector` for pgvector, `news-breaking-opensearch` for OpenSearch). The KPI comparison card automatically switches to show **RocksDB · Qdrant · pgvec · OS** F1 scores side by side, and the **Detector view** dropdown lets you inspect any backend's decisions and alerts.
+- **Backend health checks & preflight status (`BackendHealthChecker`, `GET /api/backends/health`):**
+  - The **Vector store** pill in the top bar (next to the title and run-status pill) turns **green** (`● Vector store: …`) when the selected backend(s) are healthy, or **red** (`● Vector store: … (<name> down)`) when any required backend is unreachable or misconfigured. Hovering shows the status of all 4 backends (`✓` / `✗` + detail); **clicking the pill** re-runs the health checks on demand.
+  - Each option in the **Backend** dropdown is annotated with `✓` or `✗ (down)`, and **All 4 (side-by-side)** shows how many backends are ready (e.g. `All 4 (side-by-side) — 4/4 ready`).
+  - Pressing **▶ Start** runs a preflight check (`RocksDB` always ready; `Qdrant` `GET /collections`; `pgvector` JDBC + `vector` extension check; `OpenSearch` `GET /_cat/plugins` + `opensearch-knn` plugin check). If a required backend is down or misconfigured, the server refuses the run with HTTP `409` and the GUI displays the exact reason instead of starting a silent 0% F1 run.
 
 ### Run Controls (Start / Pause / Stop)
 
@@ -374,7 +419,7 @@ Three lanes, left to right:
 
 Click any story to open the **inspector** at the bottom of the page. It shows the full text, ground-truth label (if the toggle is on), the decision steps, and in LLM mode the verifier's verdict.
 
-Use the **Detector view** dropdown to switch the lanes between the vector-only and vector + LLM detectors. Use the **Show Ground Truth** toggle to hide or reveal the answer key.
+Use the **Detector view** dropdown to switch the lanes between detectors. Its options follow the Backend (see above): vector-only and vector + LLM in single-backend mode, or RocksDB, Qdrant, pgvector and OpenSearch in All 4 mode. Use the **Show Ground Truth** toggle to hide or reveal the answer key.
 
 The Pipeline Lane View is designed for projection. It has no scrolling panels by default and uses animation only for live events. Initial page loads show existing stories in their current lane without replaying the animations.
 
@@ -384,7 +429,7 @@ The Pipeline Lane View is designed for projection. It has no scrolling panels by
 
 - **Top Bar:**
   - **Run Status Pill:** transitions from `IDLE` → `LIVE · X / 48 articles` (green) → `FINISHED · 48 / 48 articles` (blue) via `news-run-status`.
-  - **Detector View Dropdown:** switches Columns 2 & 4 between **Vector-only (`news-breaking`)** and **Vector + LLM verify (`news-breaking-llm`)** (which also displays each purple **LLM verdict** box).
+  - **Detector View Dropdown:** switches Columns 2 & 4 between the detectors for the selected Backend. In single-backend mode that is **Vector-only (`news-breaking`)** or **Vector + LLM verify (`news-breaking-llm`)**, which also displays each purple **LLM verdict** box. In All 4 mode it is **RocksDB**, **Qdrant**, **pgvector** or **OpenSearch** (`news-breaking-<backend>`).
   - **Show Ground Truth (No Cheating) Toggle:** hides/reveals ground-truth badges (`TRUTH: BREAKING`, `TRUE POSITIVE`, `FALSE POSITIVE`) and the per-story scorecard.
   - **Clear View:** clears the in-memory dashboard state between runs.
 - **KPI Strip:** live **Articles**, **Precision**, **Recall**, **F1**, **Confusion Matrix (TP/FP/FN/TN)**, **Breaking Stories**, and the **A/B: Vector vs. LLM** F1 comparison card.
@@ -407,7 +452,7 @@ The Pipeline Lane View is designed for projection. It has no scrolling panels by
 | `STREAMS_APP_ID` | `ai-news-breaking-detector` | Streams | Kafka Streams `application.id` |
 | `STREAMS_OFFSET_RESET` | `latest` | Streams | `latest` or `earliest` |
 | `BREAKING_WINDOW_MS` | `120000` | Streams | Sliding window size in ms (2 minutes) |
-| `VECTOR_BACKEND` | `rocksdb` | Streams | Window storage and search: `rocksdb` (embedded), `qdrant`, or `pgvector` |
+| `VECTOR_BACKEND` | `rocksdb` | Streams | Window storage and search: `rocksdb` (embedded), `qdrant`, `pgvector`, or `opensearch` |
 | `QDRANT_URL` | `http://localhost:6333` | Streams | Qdrant REST endpoint (used when `VECTOR_BACKEND=qdrant`) |
 | `QDRANT_COLLECTION` | `news_window_<STREAMS_APP_ID>` | Streams | Qdrant collection name; the default keeps the two detectors separate |
 | `QDRANT_CANDIDATE_LIMIT` | `200` | Streams | Maximum neighbours Qdrant returns per search |
@@ -416,6 +461,11 @@ The Pipeline Lane View is designed for projection. It has no scrolling panels by
 | `PGVECTOR_PASSWORD` | *(empty)* | Streams | PostgreSQL password |
 | `PGVECTOR_TABLE` | `news_window_<STREAMS_APP_ID>` | Streams | Table name; the default keeps the two detectors separate |
 | `PGVECTOR_CANDIDATE_LIMIT` | `200` | Streams | Maximum neighbours pgvector returns per search |
+| `OPENSEARCH_URL` | `https://localhost:9200` | Streams | OpenSearch REST endpoint (use `http://localhost:9200` for local Homebrew OpenSearch, or `https://<host>:9200` for Instaclustr) |
+| `OPENSEARCH_USER` | *(empty)* | Streams | HTTP Basic Auth username (required for Instaclustr managed OpenSearch; omit for unauthenticated local OpenSearch) |
+| `OPENSEARCH_PASSWORD` | *(empty)* | Streams | HTTP Basic Auth password |
+| `OPENSEARCH_INDEX` | `news-window-<STREAMS_APP_ID>` | Streams | Lowercase k-NN index name; the default keeps detectors separate |
+| `OPENSEARCH_CANDIDATE_LIMIT` | `200` | Streams | Maximum neighbours OpenSearch returns per search |
 | `BREAKING_SIMILARITY_THRESHOLD` | `0.75` | Streams | Cosine similarity threshold for matching |
 | `BREAKING_MIN_CLUSTER_SIZE` | `3` | Streams | Minimum articles in cluster to trigger breaking alert |
 | `BREAKING_LLM_VERIFY` | `false` | Streams | Enable Stage-2 LLM cluster verification |
@@ -464,14 +514,14 @@ All three backends agreed on the exact same 4 breaking article IDs. At demo wind
 
 | Area | Files | Lines |
 |---|---:|---:|
-| Java main code | 25 | 3,041 |
-| Java unit test | 1 | 135 |
-| Web GUI (JS, CSS, HTML) | 5 | 2,446 |
+| Java main code | 27 | 3,531 |
+| Java unit test | 1 | 151 |
+| Web GUI (JS, CSS, HTML) | 5 | 2,740 |
 | Bash topic script | 1 | 51 |
-| **Total source** | | **5,673** |
+| **Total source** | | **6,473** |
 | `pom.xml` | 1 | 84 |
 
-Line counts include comments and blank lines. The largest Java files are `DemoDashboardServerMain.java` (646), `DemoRunController.java` (370) and `NewsGeneratorProducerMain.java` (271). `QdrantVectorWindowStore.java` (237), `PgVectorWindowStore.java` (219) and `BreakingNewsProcessor.java` (219) hold the vector-search backends and processor logic.
+Line counts include comments and blank lines. The largest Java files are `DemoDashboardServerMain.java` (671), `DemoRunController.java` (374) and `NewsGeneratorProducerMain.java` (271). `OpenSearchVectorWindowStore.java` (258), `QdrantVectorWindowStore.java` (237), `PgVectorWindowStore.java` (219) and `BreakingNewsProcessor.java` (219) hold the vector-search backends and processor logic.
 
 **How complex is the Kafka Streams DSL part?**
 
@@ -524,7 +574,7 @@ Kafka offers two ways to write a consuming application. **Kafka Streams** is a l
 - Exactly-once covers only Kafka-to-Kafka writes.
 - There is more code to write and test, and no built-in fault-tolerant state.
 
-**For this project:** the detector's window is small and fits in one partition, so Streams with RocksDB is the simplest correct option. Clients would make more sense if the detector had to run across many instances against a shared store, or if embedding and search needed async concurrency. Either way, the time-basis issue in the Limitations section applies to both approaches.
+**For this project:** the detector's window is small and fits in one partition, so Streams with RocksDB is the simplest correct option. Clients would make more sense if the detector had to run across many instances against a shared store, or if embedding and search needed async concurrency.
 
 ---
 
@@ -612,7 +662,7 @@ evictor.scheduleAtFixedRate(() -> {
 - **No replay on restart.** The consumer resumes from its committed offset, and the window is already in the table. This is the main simplification over the plain-client RocksDB version.
 - **The window is global.** Every instance searches the same table, so a burst split across partitions still clusters. The trade-off is a race: two instances can each miss the other's article if their inserts have not committed yet.
 - **Commit after writing.** Committing offsets after the database writes gives at-least-once processing. A crash can replay some articles. The upserts are idempotent, but alerts can be sent twice. Sending the alert after `markEmitted` makes duplicates more likely than dropped alerts, which suits a demo. Exactly-once would need the alerts and the offsets in one transaction, and the Postgres write sits outside it.
-- **Eviction uses the event-time watermark.** The cutoff and the search both use event time, which avoids the mixed-clock bug described in the Limitations section. The watermark only moves forward, so a lagging consumer evicts less, not more.
+- **Eviction uses the event-time watermark.** The cutoff and the search both use event time, matching the fix in `BreakingNewsProcessor`. The watermark only moves forward, so a lagging consumer evicts less, not more.
 - **No vector index.** The table has only a B-tree on `event_time_ms`, so `ORDER BY embedding <=> ...` is an exact scan over the rows in the window. An HNSW index would make the search approximate and faster at large sizes, which is a separate decision.
 
 ---
@@ -631,13 +681,15 @@ Building this demo showed that the difficult part of a streaming AI system is no
 
 5. **At demo scale, the three backends produce identical results.** With about 24 vectors in the window, Qdrant and pgvector search exhaustively and match RocksDB exactly. The differences that matter (approximate recall, latency, operational cost) appear only at much larger window sizes, which have not been tested. The comparison shows the abstraction works, not which backend is better.
 
-6. **Embedding is a shared, expensive step, and it is duplicated.** In All 3 mode, each detector calls Ollama for every article. The vectors also lock the system to one model: changing the model changes the dimension, which breaks existing Qdrant collections and pgvector tables. A better design is one embedding stage that writes `(articleId, vector)` to a topic, which the detectors then consume.
+6. **Embedding is a shared, expensive step, and it is duplicated.** In All 4 mode, each detector calls Ollama for every article. The vectors also lock the system to one model: changing the model changes the dimension, which breaks existing Qdrant collections and pgvector tables. A better design is one embedding stage that writes `(articleId, vector)` to a topic, which the detectors then consume.
 
-7. **Window semantics must be defined explicitly in every store.** Eviction runs on a wall-clock punctuator, not event time. The 7 vectors missing from the Qdrant run were the 2-minute window working as intended, but confirming that took analysis. Each store has its own window behaviour, so the definition should be written down once and enforced everywhere.
+7. **Window semantics must be defined explicitly in every store.** Eviction is driven by the event-time watermark (see item 10), not the wall clock. The 7 vectors missing from the Qdrant run were the 2-minute window working as intended, but confirming that took analysis. Each store has its own window behaviour, so the definition should be written down once and enforced everywhere.
 
 8. **Retroactive alerts need state and have a cost.** Promoting earlier articles requires them to still be in the window. Downstream consumers must also handle alerts that are sent and later superseded.
 
 9. **Observability was part of the design.** The per-article decision traces and the lane view were the most useful debugging tools. Streaming systems are hard to understand from logs alone, so making the flow visible was necessary, not decorative.
+
+10. **Search and eviction must share one clock. We got this wrong, then fixed it.** The search used each article's event time, but eviction ran on the wall clock (`wallClock - windowMs`). Normal demo runs keep up in real time, so the two clocks agree and the bug stays hidden. If the detector falls behind, or replays old records after a restart, the wall clock runs ahead of the event times being processed, and articles still inside the window get evicted early. That causes missed clusters. The fix was to track an event-time watermark (the highest event time seen so far) and evict relative to it, so both operations use the same clock. Lesson: when a window is defined by time, decide which clock defines it and use that clock everywhere, and test with lagging or replayed timestamps, not just live-paced data.
 
 **A caution on the vector database.** At about 12 articles per minute and a 2-minute window, an in-memory list would work. An external store is justified by shared state across instances and by scale, and this demo tests neither.
 
@@ -656,6 +708,5 @@ Building this demo showed that the difficult part of a streaming AI system is no
 - **Direct similarity only (no transitive chaining):** Retroactive alerts match articles directly similar to the triggering article; they do not perform multi-hop graph clustering.
 - **Fixed scenario order:** `NewsGeneratorProducerMain` cycles through 5 built-in breaking scenarios in order (randomizing slot positions and LLM wording each run).
 - **Prompt & threshold tuning:** Raising `BREAKING_SIMILARITY_THRESHOLD` (e.g. `0.88–0.90`) or tightening the Stage-2 LLM prompt to require shared named entities/locations/incidents—and adding deliberate "hard negative" background stories—are natural next experiments.
-- **Embedding cost in side-by-side mode:** each detector embeds every article independently, so `All 3` triples the Ollama embedding calls. A shared embedding step would fix this.
-- **Mixed time bases in window eviction (known bug):** `BreakingNewsProcessor` measures the window cutoff in event time, using the record timestamp (falling back to `publishedAtEpochMs`). It evicts expired articles using the wall clock (`evictExpired` calls `evictOlderThan(wallClock - windowMs)`). These two clocks agree only when the detector keeps up in real time. If the detector falls behind, the wall clock runs ahead of the event times it is processing, so articles that are still inside the window for the current event time can be evicted early. This is latent in normal runs, but it will cause missed clusters under load or after a restart that replays old records. The fix is to evict relative to the event time of the record being processed (or a watermark derived from it), so the same clock governs both the search and the eviction.
+- **Embedding cost in side-by-side mode:** each detector embeds every article independently, so `All 4` quadruples the Ollama embedding calls. A shared embedding step would fix this.
 - **No persistence across restarts in the Web GUI:** `DemoDashboardServerMain` holds its view state in memory and rebuilds from Kafka on restart (`DASHBOARD_OFFSET_RESET=earliest`).
