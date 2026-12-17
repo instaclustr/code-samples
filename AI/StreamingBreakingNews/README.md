@@ -480,6 +480,143 @@ Line counts include comments and blank lines. The largest Java files are `DemoDa
 
 Kafka Streams' built-in windowed aggregations can't express "find vectors similar to this one within the window," so the custom processor is needed. The DSL handles routing and wiring; the processor is where the logic and most of the debugging effort sit.
 
+## Kafka Streams vs. Kafka Clients
+
+Kafka offers two ways to write a consuming application. **Kafka Streams** is a library that manages state, timers, and recovery for you. **Kafka clients** (the plain producer and consumer APIs) give you the log and leave the rest to your code. This project uses Streams for the detector by default and keeps the external vector stores for comparison.
+
+| Concern | Kafka Streams | Kafka clients |
+|---|---|---|
+| Windowed state | Built in (RocksDB state store per partition) | You build it, or use an external store |
+| State recovery | Automatic, from a changelog topic | Replay the input topic (`offsetsForTimes`) or restore from your own store |
+| Timers | Punctuators (event time or wall clock) | `ScheduledExecutorService` or a check in the poll loop |
+| Exactly-once | Built in (`processing.guarantee=exactly_once_v2`) | Kafka-to-Kafka only, via transactions; external writes are not covered |
+| Partition assignment and rebalancing | Managed | Managed by the consumer group, but state handling on rebalance is yours |
+| Dynamic routing (20 category topics) | One `flatMap` with a `TopicNameExtractor` | A few lines of producer code |
+| Blocking calls (Ollama, HTTP, JDBC) | Run on stream threads, so slow calls can trigger rebalances | Full control: batch, run concurrently, or use async I/O |
+| Language | JVM only | Any language with a Kafka client |
+| Testing | `TopologyTestDriver` runs without a broker | Usually needs a broker or a mock |
+
+**Pros of Kafka Streams**
+
+- Window state, timers, recovery and exactly-once come built in, and they are the hard parts to get right.
+- The DSL makes routing and simple transforms short and readable.
+- Standby replicas and changelog-backed state give fast failover.
+- `TopologyTestDriver` allows fast unit tests with no broker.
+
+**Cons of Kafka Streams**
+
+- State is partition-local, so a global similarity search across partitions needs either a single key or an external store.
+- The Processor API is verbose, and the topology is harder to debug than straight-line code.
+- Blocking calls to Ollama or a vector DB sit on stream threads. Under load they can exceed `max.poll.interval.ms` and cause rebalances.
+- The framework has a large configuration surface, and RocksDB tuning and disk I/O are yours to manage.
+- Calls to external systems fall outside the exactly-once guarantee.
+
+**Pros of Kafka clients**
+
+- You control threading, batching and async I/O, so embedding and search can run in parallel.
+- Shared external state is simple to set up across instances.
+- The model is explicit: no hidden state, timers or topology.
+- Any language can use them, and the footprint is smaller.
+
+**Cons of Kafka clients**
+
+- You build windowing, eviction, recovery and rebalance handling yourself, which is where bugs like the mixed time-base issue tend to appear.
+- Exactly-once covers only Kafka-to-Kafka writes.
+- There is more code to write and test, and no built-in fault-tolerant state.
+
+**For this project:** the detector's window is small and fits in one partition, so Streams with RocksDB is the simplest correct option. Clients would make more sense if the detector had to run across many instances against a shared store, or if embedding and search needed async concurrency. Either way, the time-basis issue in the Limitations section applies to both approaches.
+
+---
+
+## Plain Kafka Client Sketch (pgvector)
+
+This is a sketch of how the detector would look as a plain Kafka client with pgvector holding the window. It is **not** implemented in this repository. The project's Streams detector uses `PgVectorWindowStore`, which runs the same SQL. Helper methods such as `embed`, `toVectorLiteral`, `toJson`, `markEmitted`, `alertRecord` and `traceRecord` are left undefined.
+
+```java
+// Setup: one JDBC connection (or a pool) and the Kafka consumer/producer.
+Connection db = DriverManager.getConnection(jdbcUrl, user, password);
+consumer.subscribe(List.of("news-unsorted"));   // no ConsumerRebalanceListener needed for state
+ScheduledExecutorService evictor = Executors.newSingleThreadScheduledExecutor();
+long[] maxEventSeen = {0L};                      // event-time watermark, used for eviction
+
+while (running) {
+    for (ConsumerRecord<String, NewsItem> rec : consumer.poll(Duration.ofMillis(500))) {
+        NewsItem item = rec.value();
+        long eventTime = rec.timestamp();
+        maxEventSeen[0] = Math.max(maxEventSeen[0], eventTime);
+        float[] vec = embed(item.embeddingText());          // Ollama call (blocking)
+        String vecLit = toVectorLiteral(vec);               // "[0.12,-0.03,...]"
+
+        // 1. Search the shared window (global across partitions and instances)
+        List<Hit> hits = new ArrayList<>();
+        try (PreparedStatement ps = db.prepareStatement(
+                "SELECT article_id, emitted_as_breaking, item_json, 1 - (embedding <=> ?::vector) AS sim "
+              + "FROM news_window WHERE event_time_ms >= ? AND article_id <> ? "
+              + "ORDER BY embedding <=> ?::vector LIMIT 200")) {
+            ps.setString(1, vecLit);
+            ps.setLong(2, eventTime - windowMs);
+            ps.setString(3, item.articleId());
+            ps.setString(4, vecLit);
+            try (ResultSet rs = ps.executeQuery()) {
+                while (rs.next()) {
+                    if (rs.getDouble(4) >= threshold) {
+                        hits.add(new Hit(rs.getString(1), rs.getBoolean(2), rs.getString(3), rs.getDouble(4)));
+                    }
+                }
+            }
+        }
+        int clusterSize = hits.size() + 1;
+        boolean breaking = clusterSize >= minClusterSize;
+
+        // 2. Store the article (idempotent: keyed by article_id)
+        try (PreparedStatement ps = db.prepareStatement(
+                "INSERT INTO news_window (article_id, event_time_ms, emitted_as_breaking, item_json, embedding) "
+              + "VALUES (?, ?, ?, ?, ?::vector) ON CONFLICT (article_id) DO UPDATE SET "
+              + "emitted_as_breaking = EXCLUDED.emitted_as_breaking, embedding = EXCLUDED.embedding")) {
+            ps.setString(1, item.articleId());
+            ps.setLong(2, eventTime);
+            ps.setBoolean(3, breaking);
+            ps.setString(4, toJson(item));
+            ps.setString(5, vecLit);
+            ps.executeUpdate();
+        }
+
+        // 3. Retroactive promotion and alerts (mark first, then send)
+        if (breaking) {
+            for (Hit h : hits) {
+                if (!h.emitted()) {
+                    markEmitted(db, h.articleId());          // UPDATE ... SET emitted_as_breaking = TRUE
+                    producer.send(alertRecord(h.articleId(), /* retroactive */ true));
+                }
+            }
+            producer.send(alertRecord(item.articleId(), /* retroactive */ false));
+        }
+        producer.send(traceRecord(item, hits, clusterSize, breaking));
+    }
+
+    consumer.commitSync();                              // commit only after the DB writes above
+}
+
+// 4. Eviction, driven by the event-time watermark rather than the wall clock
+evictor.scheduleAtFixedRate(() -> {
+    try (PreparedStatement ps = db.prepareStatement(
+            "DELETE FROM news_window WHERE event_time_ms < ?")) {
+        ps.setLong(1, maxEventSeen[0] - windowMs);
+        ps.executeUpdate();
+    } catch (SQLException e) { throw new IllegalStateException(e); }
+}, 10, 10, TimeUnit.SECONDS);
+```
+
+**What this version shows:**
+
+- **No replay on restart.** The consumer resumes from its committed offset, and the window is already in the table. This is the main simplification over the plain-client RocksDB version.
+- **The window is global.** Every instance searches the same table, so a burst split across partitions still clusters. The trade-off is a race: two instances can each miss the other's article if their inserts have not committed yet.
+- **Commit after writing.** Committing offsets after the database writes gives at-least-once processing. A crash can replay some articles. The upserts are idempotent, but alerts can be sent twice. Sending the alert after `markEmitted` makes duplicates more likely than dropped alerts, which suits a demo. Exactly-once would need the alerts and the offsets in one transaction, and the Postgres write sits outside it.
+- **Eviction uses the event-time watermark.** The cutoff and the search both use event time, which avoids the mixed-clock bug described in the Limitations section. The watermark only moves forward, so a lagging consumer evicts less, not more.
+- **No vector index.** The table has only a B-tree on `event_time_ms`, so `ORDER BY embedding <=> ...` is an exact scan over the rows in the window. An HNSW index would make the search approximate and faster at large sizes, which is a separate decision.
+
+---
+
 ## What We Learned
 
 Building this demo showed that the difficult part of a streaming AI system is not the plumbing. It is defining what "similar" and "breaking" mean, and measuring whether the system gets that right.
@@ -520,4 +657,5 @@ Building this demo showed that the difficult part of a streaming AI system is no
 - **Fixed scenario order:** `NewsGeneratorProducerMain` cycles through 5 built-in breaking scenarios in order (randomizing slot positions and LLM wording each run).
 - **Prompt & threshold tuning:** Raising `BREAKING_SIMILARITY_THRESHOLD` (e.g. `0.88–0.90`) or tightening the Stage-2 LLM prompt to require shared named entities/locations/incidents—and adding deliberate "hard negative" background stories—are natural next experiments.
 - **Embedding cost in side-by-side mode:** each detector embeds every article independently, so `All 3` triples the Ollama embedding calls. A shared embedding step would fix this.
+- **Mixed time bases in window eviction (known bug):** `BreakingNewsProcessor` measures the window cutoff in event time, using the record timestamp (falling back to `publishedAtEpochMs`). It evicts expired articles using the wall clock (`evictExpired` calls `evictOlderThan(wallClock - windowMs)`). These two clocks agree only when the detector keeps up in real time. If the detector falls behind, the wall clock runs ahead of the event times it is processing, so articles that are still inside the window for the current event time can be evicted early. This is latent in normal runs, but it will cause missed clusters under load or after a restart that replays old records. The fix is to evict relative to the event time of the record being processed (or a watermark derived from it), so the same clock governs both the search and the eviction.
 - **No persistence across restarts in the Web GUI:** `DemoDashboardServerMain` holds its view state in memory and rebuilds from Kafka on restart (`DASHBOARD_OFFSET_RESET=earliest`).
