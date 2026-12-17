@@ -160,7 +160,34 @@ Both detectors consume `news-unsorted` independently and appear side by side in 
 
 ---
 
-## Web GUI Guide (`http://localhost:8080`)
+## Web GUI Guide
+
+The dashboard server (`DemoDashboardServerMain`) serves two views on `http://localhost:8080`, both fed live by Server-Sent Events from Kafka:
+
+| View | URL | Best for |
+|---|---|---|
+| **4-Column View** | `http://localhost:8080/` | Detailed inspection: routing topics, decision traces, KPIs |
+| **Pipeline Lane View** | `http://localhost:8080/lanes` | Presenting: stories visibly moving left to right through the pipeline |
+
+Both views share the same backend state, the same run-status pill, the Detector View dropdown, the Ground Truth toggle and the A/B KPI bar. Use the button in the top bar to switch between them.
+
+### Pipeline Lane View (`/lanes`)
+
+Three lanes, left to right:
+
+1. **Generated** (`news-unsorted`): stories land here as Llama3 writes them. Each story is held here for a configurable **Hold** time (0s, 2.5s, 5s default, or 8s) so viewers can read it before it moves. While a story is waiting, it shows a pulsing amber **`classifying…`** badge, which stays on until its decision arrives and the hold time has passed.
+2. **Classified & Routed** (`news.<category>` plus the RocksDB window): stories slide in once Kafka Streams has evaluated them, showing their cosine similarity, cluster progress (`c1/3`, `c2/3`) and routed category badges.
+3. **Breaking Detected** (`news-breaking` or `news-breaking-llm`): a story moves here when a cluster reaches the minimum size. The triggering story is marked `TRIGGERED`, and earlier cluster members that are promoted retroactively are marked `RETROACTIVE`, with a red glow.
+
+Click any story to open the **inspector** at the bottom of the page. It shows the full text, ground-truth label (if the toggle is on), the decision steps, and in LLM mode the verifier's verdict.
+
+Use the **Detector view** dropdown to switch the lanes between the vector-only and vector + LLM detectors. Use the **Show Ground Truth** toggle to hide or reveal the answer key.
+
+The Pipeline Lane View is designed for projection. It has no scrolling panels by default and uses animation only for live events. Initial page loads show existing stories in their current lane without replaying the animations.
+
+### 4-Column View (`/`)
+
+
 
 - **Top Bar:**
   - **Run Status Pill:** transitions from `IDLE` → `LIVE · X / 48 articles` (green) → `FINISHED · 48 / 48 articles` (blue) via `news-run-status`.

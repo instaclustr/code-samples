@@ -1,5 +1,6 @@
 const state = {
   mode: "vector",
+  holdMs: 5000,
   showGroundTruth: true,
   selectedArticleId: null,
   articles: new Map(),
@@ -15,12 +16,15 @@ const state = {
   // Keyed DOM elements so cards move smoothly between lanes without rebuilding
   tokenEls: new Map(),
   tokenStage: new Map(), // articleId -> 1 | 2 | 3
+  arrivedAt: new Map(),  // articleId -> Date.now() for live SSE arrivals only
+  pendingTimers: new Map(),
 };
 
 const els = {
   connDot: document.getElementById("conn-dot"),
   runStatusPill: document.getElementById("run-status-pill"),
   modeSelect: document.getElementById("mode-select"),
+  holdSelect: document.getElementById("hold-select"),
   toggleTruth: document.getElementById("toggle-truth"),
   btnClear: document.getElementById("btn-clear"),
   kpiArticles: document.getElementById("kpi-articles"),
@@ -154,7 +158,15 @@ function updateTokenContent(el, articleId, stage) {
   el.classList.toggle("truth-breaking", Boolean(state.showGroundTruth && truth?.breaking));
   el.classList.toggle("stage-breaking", stage === 3);
 
+  // "Classifying…" while the story is still in Stage 1: either the decision hasn't arrived yet,
+  // or the story is being held in the Generated lane for the configured hold time.
+  const isClassifying = stage === 1 && (!dec || state.pendingTimers.has(articleId));
+  el.classList.toggle("classifying", isClassifying);
+
   const badges = [];
+  if (isClassifying) {
+    badges.push(`<span class="badge badge-classifying">classifying…</span>`);
+  }
   if (state.showGroundTruth && truth) {
     if (stage === 3) {
       badges.push(truth.breaking
@@ -187,7 +199,26 @@ function updateTokenContent(el, articleId, stage) {
 
 function upsertToken(articleId, animate = true) {
   if (!state.articles.has(articleId)) return;
-  const targetStage = computeStage(articleId);
+  let targetStage = computeStage(articleId);
+
+  // Hold live stories in Stage 1 ("Generated") for state.holdMs so viewers see them before they slide
+  if (animate && targetStage > 1 && state.holdMs > 0) {
+    const arrived = state.arrivedAt.get(articleId);
+    if (arrived != null) {
+      const remaining = state.holdMs - (Date.now() - arrived);
+      if (remaining > 0) {
+        targetStage = 1;
+        if (!state.pendingTimers.has(articleId)) {
+          const timer = setTimeout(() => {
+            state.pendingTimers.delete(articleId);
+            upsertToken(articleId, true);
+          }, remaining);
+          state.pendingTimers.set(articleId, timer);
+        }
+      }
+    }
+  }
+
   const prevStage = state.tokenStage.get(articleId);
   let el = state.tokenEls.get(articleId);
 
@@ -314,6 +345,9 @@ function connectSse() {
   es.addEventListener("article", (e) => {
     const item = JSON.parse(e.data);
     state.articles.set(item.articleId, item);
+    if (!state.arrivedAt.has(item.articleId)) {
+      state.arrivedAt.set(item.articleId, Date.now());
+    }
     renderRunStatus();
     renderMetrics();
     upsertToken(item.articleId, true);
@@ -384,6 +418,9 @@ function connectSse() {
     state.categoriesByArticle.clear();
     state.tokenEls.clear();
     state.tokenStage.clear();
+    state.arrivedAt.clear();
+    state.pendingTimers.forEach((t) => clearTimeout(t));
+    state.pendingTimers.clear();
     state.metrics = null;
     state.metricsLlm = null;
     state.runStatus = null;
@@ -402,6 +439,10 @@ els.modeSelect.addEventListener("change", (e) => {
   state.mode = e.target.value;
   renderMetrics();
   refreshAllTokens(false);
+});
+
+els.holdSelect.addEventListener("change", (e) => {
+  state.holdMs = Number(e.target.value) || 0;
 });
 
 els.toggleTruth.addEventListener("change", (e) => {

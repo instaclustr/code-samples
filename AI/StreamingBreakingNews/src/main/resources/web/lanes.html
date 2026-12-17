@@ -60,6 +60,20 @@
     .token.selected { border-color: var(--blue); box-shadow: 0 0 0 1px var(--blue); }
     .token.truth-breaking { border-right: 4px solid var(--amber); }
     .token.stage-breaking { border-left: 4px solid var(--red); }
+    .token.classifying {
+      border-color: rgba(245, 185, 66, 0.55);
+      background: rgba(245, 185, 66, 0.06);
+    }
+    .badge-classifying {
+      background: rgba(245, 185, 66, 0.18);
+      color: var(--amber);
+      border: 1px solid rgba(245, 185, 66, 0.5);
+      animation: classifyPulse 1.1s ease-in-out infinite;
+    }
+    @keyframes classifyPulse {
+      0%, 100% { opacity: 0.45; }
+      50% { opacity: 1; }
+    }
     .token.enter-slide {
       animation: slideInFromLeft 0.45s cubic-bezier(0.2, 0.85, 0.25, 1);
     }
@@ -133,6 +147,15 @@
         <select id="mode-select" class="mode-select">
           <option value="vector">Vector-only (news-breaking)</option>
           <option value="llm">Vector + LLM verify (news-breaking-llm)</option>
+        </select>
+      </label>
+      <label class="toggle" title="Minimum time a live story stays in the Generated lane before sliding to Classified">
+        <span>Hold:</span>
+        <select id="hold-select" class="mode-select">
+          <option value="0">0s (instant)</option>
+          <option value="2500">2.5s</option>
+          <option value="5000" selected>5s</option>
+          <option value="8000">8s</option>
         </select>
       </label>
       <label class="toggle">
