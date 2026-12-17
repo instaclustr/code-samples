@@ -1,0 +1,140 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>AI Streaming News Router &amp; Breaking News Detector</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-title">
+        <span class="pulse-dot" id="conn-dot"></span>
+        <h1>AI Streaming News &amp; Breaking Detector</h1>
+        <span class="run-pill idle" id="run-status-pill">IDLE</span>
+      </div>
+      <p class="subtitle">
+        Local Llama3 Generator &rarr; <code>news-unsorted</code> &rarr; Kafka Streams (20 Category Topics + Embedded RocksDB Vector Search) &rarr; <code>news-breaking</code>
+      </p>
+    </div>
+
+    <div class="controls">
+      <label class="toggle" title="Choose which detector's decisions and breaking alerts the columns show. Both are always scored in the KPI bar.">
+        <span>Detector view:</span>
+        <select id="mode-select" class="mode-select">
+          <option value="vector">Vector-only (news-breaking)</option>
+          <option value="llm">Vector + LLM verify (news-breaking-llm)</option>
+        </select>
+      </label>
+      <label class="toggle" title="Ground truth lives on a separate Kafka topic (news-ground-truth) that the detector never reads.">
+        <input type="checkbox" id="toggle-truth" checked />
+        <span>Show Ground Truth (No Cheating)</span>
+      </label>
+      <button id="btn-clear" class="btn-secondary">Clear View</button>
+      <a href="/lanes" class="btn-secondary" style="text-decoration:none;">Pipeline Lane View &rarr;</a>
+    </div>
+  </header>
+
+  <section class="metrics-strip">
+    <div class="kpi">
+      <span class="kpi-label">Articles</span>
+      <span class="kpi-value" id="kpi-articles">0</span>
+    </div>
+    <div class="kpi">
+      <span class="kpi-label">Precision</span>
+      <span class="kpi-value accent-green" id="kpi-precision">—</span>
+    </div>
+    <div class="kpi">
+      <span class="kpi-label">Recall</span>
+      <span class="kpi-value accent-green" id="kpi-recall">—</span>
+    </div>
+    <div class="kpi">
+      <span class="kpi-label">F1 Score</span>
+      <span class="kpi-value accent-blue" id="kpi-f1">—</span>
+    </div>
+    <div class="kpi">
+      <span class="kpi-label">Confusion Matrix</span>
+      <span class="kpi-value mono" id="kpi-matrix">TP 0 · FP 0 · FN 0 · TN 0</span>
+    </div>
+    <div class="kpi">
+      <span class="kpi-label">Breaking Stories</span>
+      <span class="kpi-value accent-red" id="kpi-stories">0 / 0</span>
+    </div>
+    <div class="kpi" title="Live A/B comparison: same articles evaluated with BREAKING_LLM_VERIFY=true on news-breaking-llm">
+      <span class="kpi-label">A/B: Vector + LLM Verify</span>
+      <span class="kpi-value mono" style="font-size:13px;color:var(--purple)" id="kpi-llm-ab">Waiting for LLM run…</span>
+    </div>
+  </section>
+
+  <main class="grid">
+    <!-- Column 1: Incoming Articles -->
+    <section class="panel">
+      <div class="panel-header">
+        <div>
+          <h2>1. Generated News Stream</h2>
+          <span class="topic-pill">news-unsorted</span>
+        </div>
+        <span class="count-badge" id="count-unsorted">0</span>
+      </div>
+      <div class="panel-body" id="feed-unsorted">
+        <div class="empty-state">Waiting for articles on <code>news-unsorted</code>…</div>
+      </div>
+    </section>
+
+    <!-- Column 2: Detector Decision Steps -->
+    <section class="panel">
+      <div class="panel-header">
+        <div>
+          <h2>2. Detector Decision Steps</h2>
+          <span class="topic-pill" id="trace-pill">news-detector-trace</span>
+        </div>
+        <span class="count-badge" id="count-decisions">0</span>
+      </div>
+      <div class="panel-body" id="feed-decisions">
+        <div class="empty-state">Waiting for Kafka Streams vector-search evaluations…</div>
+      </div>
+    </section>
+
+    <!-- Column 3: 20 Category Topics -->
+    <section class="panel">
+      <div class="panel-header">
+        <div>
+          <h2>3. Content-Based Routing</h2>
+          <span class="topic-pill">news.&lt;category&gt; (20 topics)</span>
+        </div>
+        <span class="count-badge" id="count-routed">0</span>
+      </div>
+      <div class="panel-body">
+        <div class="category-grid" id="category-grid"></div>
+        <div class="category-detail" id="category-detail">
+          <div class="detail-header">
+            <span id="category-detail-title">Click any category topic above to inspect routed articles</span>
+            <button id="btn-clear-cat" class="btn-tiny hidden">Show all</button>
+          </div>
+          <div id="category-detail-list"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Column 4: Breaking News & Accuracy -->
+    <section class="panel">
+      <div class="panel-header">
+        <div>
+          <h2>4. Detected Breaking News</h2>
+          <span class="topic-pill breaking-pill" id="breaking-pill">news-breaking</span>
+        </div>
+        <span class="count-badge breaking-badge" id="count-breaking">0</span>
+      </div>
+      <div class="panel-body">
+        <div class="story-scorecard" id="story-scorecard"></div>
+        <div id="feed-breaking">
+          <div class="empty-state">No breaking clusters detected yet…</div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <script src="/app.js"></script>
+</body>
+</html>

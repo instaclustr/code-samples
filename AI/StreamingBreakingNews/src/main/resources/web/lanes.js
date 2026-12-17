@@ -1,0 +1,417 @@
+const state = {
+  mode: "vector",
+  showGroundTruth: true,
+  selectedArticleId: null,
+  articles: new Map(),
+  groundTruth: new Map(),
+  decisions: new Map(),
+  decisionsLlm: new Map(),
+  breakingAlerts: new Map(),
+  breakingLlmAlerts: new Map(),
+  categoriesByArticle: new Map(),
+  metrics: null,
+  metricsLlm: null,
+  runStatus: null,
+  // Keyed DOM elements so cards move smoothly between lanes without rebuilding
+  tokenEls: new Map(),
+  tokenStage: new Map(), // articleId -> 1 | 2 | 3
+};
+
+const els = {
+  connDot: document.getElementById("conn-dot"),
+  runStatusPill: document.getElementById("run-status-pill"),
+  modeSelect: document.getElementById("mode-select"),
+  toggleTruth: document.getElementById("toggle-truth"),
+  btnClear: document.getElementById("btn-clear"),
+  kpiArticles: document.getElementById("kpi-articles"),
+  kpiPrecision: document.getElementById("kpi-precision"),
+  kpiRecall: document.getElementById("kpi-recall"),
+  kpiF1: document.getElementById("kpi-f1"),
+  kpiMatrix: document.getElementById("kpi-matrix"),
+  kpiLlmAb: document.getElementById("kpi-llm-ab"),
+  countStage1: document.getElementById("count-stage-1"),
+  countStage2: document.getElementById("count-stage-2"),
+  countStage3: document.getElementById("count-stage-3"),
+  breakingPill: document.getElementById("breaking-pill"),
+  laneGenerated: document.getElementById("lane-generated"),
+  laneClassified: document.getElementById("lane-classified"),
+  laneBreaking: document.getElementById("lane-breaking"),
+  inspector: document.getElementById("inspector"),
+};
+
+function activeDecisions() {
+  return state.mode === "llm" ? state.decisionsLlm : state.decisions;
+}
+
+function activeBreaking() {
+  return state.mode === "llm" ? state.breakingLlmAlerts : state.breakingAlerts;
+}
+
+function activeMetrics() {
+  return state.mode === "llm" ? state.metricsLlm : state.metrics;
+}
+
+function esc(str) {
+  return String(str ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
+
+function fmtPct(v) {
+  if (v == null || Number.isNaN(v)) return "—";
+  return `${(v * 100).toFixed(1)}%`;
+}
+
+function fmtTime(ms) {
+  if (!ms) return "";
+  return new Date(ms).toLocaleTimeString([], { hour12: false });
+}
+
+function computeStage(articleId) {
+  if (activeBreaking().has(articleId)) return 3;
+  if (activeDecisions().has(articleId)) return 2;
+  return 1;
+}
+
+function laneForStage(stage) {
+  if (stage === 3) return els.laneBreaking;
+  if (stage === 2) return els.laneClassified;
+  return els.laneGenerated;
+}
+
+function renderRunStatus() {
+  const rs = state.runStatus;
+  const seen = state.articles.size;
+  els.runStatusPill.classList.remove("idle", "live", "finished");
+  if (!rs) {
+    els.runStatusPill.classList.add("idle");
+    els.runStatusPill.textContent = seen > 0 ? `LOADED · ${seen} articles` : "IDLE";
+    return;
+  }
+  if (rs.status === "RUNNING") {
+    els.runStatusPill.classList.add("live");
+    els.runStatusPill.textContent = `LIVE · ${seen} / ${rs.expectedArticles} articles`;
+  } else if (rs.status === "FINISHED") {
+    const total = rs.publishedArticles || seen;
+    els.runStatusPill.classList.add("finished");
+    els.runStatusPill.textContent = `FINISHED · ${total} / ${rs.expectedArticles} articles`;
+  } else {
+    els.runStatusPill.classList.add("idle");
+    els.runStatusPill.textContent = rs.status;
+  }
+}
+
+function renderMetrics() {
+  const m = activeMetrics();
+  const v = state.metrics;
+  const l = state.metricsLlm;
+  els.breakingPill.textContent = state.mode === "llm" ? "news-breaking-llm" : "news-breaking";
+
+  if (v && l && l.articlesSeen > 0 && (v.tp + v.fp + l.tp + l.fp) > 0) {
+    els.kpiLlmAb.textContent = `Vector F1 ${fmtPct(v.f1)} · LLM F1 ${fmtPct(l.f1)}`;
+  } else {
+    els.kpiLlmAb.textContent = "Waiting for LLM run…";
+  }
+
+  if (!m || m.articlesSeen === 0) {
+    els.kpiArticles.textContent = String(state.articles.size);
+    els.kpiPrecision.textContent = "—";
+    els.kpiRecall.textContent = "—";
+    els.kpiF1.textContent = "—";
+    els.kpiMatrix.textContent = "TP 0 · FP 0 · FN 0 · TN 0";
+    return;
+  }
+  els.kpiArticles.textContent = String(Math.max(state.articles.size, m.articlesSeen));
+  els.kpiPrecision.textContent = fmtPct(m.precision);
+  els.kpiRecall.textContent = fmtPct(m.recall);
+  els.kpiF1.textContent = fmtPct(m.f1);
+  els.kpiMatrix.textContent = `TP ${m.tp} · FP ${m.fp} · FN ${m.fn} · TN ${m.tn}`;
+}
+
+function updateCounts() {
+  let c1 = 0, c2 = 0, c3 = 0;
+  state.tokenStage.forEach((s) => {
+    if (s === 1) c1++;
+    else if (s === 2) c2++;
+    else if (s === 3) c3++;
+  });
+  els.countStage1.textContent = String(c1);
+  els.countStage2.textContent = String(c2);
+  els.countStage3.textContent = String(c3);
+}
+
+function updateTokenContent(el, articleId, stage) {
+  const item = state.articles.get(articleId);
+  if (!item) return;
+  const truth = state.groundTruth.get(articleId);
+  const dec = activeDecisions().get(articleId);
+  const alert = activeBreaking().get(articleId);
+  const cats = state.categoriesByArticle.get(articleId) || item.categories || [];
+
+  el.classList.toggle("selected", state.selectedArticleId === articleId);
+  el.classList.toggle("truth-breaking", Boolean(state.showGroundTruth && truth?.breaking));
+  el.classList.toggle("stage-breaking", stage === 3);
+
+  const badges = [];
+  if (state.showGroundTruth && truth) {
+    if (stage === 3) {
+      badges.push(truth.breaking
+        ? `<span class="badge badge-stored">TP (${esc(truth.storyId)})</span>`
+        : `<span class="badge badge-truth-breaking">FALSE POSITIVE</span>`);
+    } else if (truth.breaking) {
+      badges.push(`<span class="badge badge-truth-breaking">TRUTH: ${esc(truth.storyId)}</span>`);
+    }
+  }
+  if (dec && stage >= 2) {
+    badges.push(`<span class="badge badge-stored">sim ${dec.bestSimilarity.toFixed(2)} · c${dec.clusterSize}/${dec.minClusterSize}</span>`);
+  }
+  if (alert && stage === 3) {
+    const isRetro = dec && dec.outcome !== "BREAKING_DETECTED";
+    badges.push(isRetro
+      ? `<span class="badge badge-retro">RETROACTIVE</span>`
+      : `<span class="badge badge-detected">TRIGGERED</span>`);
+  }
+  cats.forEach((c) => badges.push(`<span class="badge badge-cat">news.${esc(c)}</span>`));
+
+  el.innerHTML = `
+    <div class="token-top">
+      <span class="mono">${esc(articleId)}</span>
+      <span>${fmtTime(item.publishedAtEpochMs)}</span>
+    </div>
+    <div class="token-title">${esc(item.headline)}</div>
+    <div class="badges">${badges.join("")}</div>
+  `;
+}
+
+function upsertToken(articleId, animate = true) {
+  if (!state.articles.has(articleId)) return;
+  const targetStage = computeStage(articleId);
+  const prevStage = state.tokenStage.get(articleId);
+  let el = state.tokenEls.get(articleId);
+
+  if (!el) {
+    el = document.createElement("div");
+    el.className = "token";
+    el.dataset.id = articleId;
+    el.addEventListener("click", () => {
+      state.selectedArticleId = state.selectedArticleId === articleId ? null : articleId;
+      state.tokenEls.forEach((node, id) => {
+        node.classList.toggle("selected", state.selectedArticleId === id);
+      });
+      renderInspector();
+    });
+    state.tokenEls.set(articleId, el);
+  }
+
+  updateTokenContent(el, articleId, targetStage);
+
+  if (prevStage !== targetStage) {
+    const lane = laneForStage(targetStage);
+    lane.prepend(el);
+    state.tokenStage.set(articleId, targetStage);
+    if (animate) {
+      el.classList.remove("enter-slide", "promote-pulse");
+      void el.offsetWidth; // trigger reflow for CSS animation
+      el.classList.add(targetStage === 3 ? "promote-pulse" : "enter-slide");
+    }
+    updateCounts();
+  }
+
+  if (state.selectedArticleId === articleId) {
+    renderInspector();
+  }
+}
+
+function refreshAllTokens(animate = false) {
+  els.laneGenerated.innerHTML = "";
+  els.laneClassified.innerHTML = "";
+  els.laneBreaking.innerHTML = "";
+  state.tokenStage.clear();
+  state.articles.forEach((_, id) => upsertToken(id, animate));
+  updateCounts();
+  renderInspector();
+}
+
+function renderInspector() {
+  const id = state.selectedArticleId;
+  if (!id || !state.articles.has(id)) {
+    els.inspector.innerHTML = `<div class="inspector-empty">Click any story card above to inspect its full text, routed categories, cosine similarity, and decision steps.</div>`;
+    return;
+  }
+  const item = state.articles.get(id);
+  const truth = state.groundTruth.get(id);
+  const dec = activeDecisions().get(id);
+  const stepsHtml = dec?.steps?.length
+    ? `<ul class="steps-list">${dec.steps.map((s) => `<li>${esc(s)}</li>`).join("")}</ul>`
+    : `<div style="color:var(--muted)">Waiting for Kafka Streams decision trace…</div>`;
+  const llmHtml = state.mode === "llm" && dec?.llmReason && !dec.llmReason.startsWith("Not evaluated")
+    ? `<div class="llm-verdict"><strong>LLM verdict:</strong> ${esc(dec.llmReason)}</div>`
+    : "";
+  const truthLine = state.showGroundTruth && truth
+    ? `<div style="margin-top:6px;color:var(--amber);font-size:11.5px;">Ground truth: ${truth.breaking ? `BREAKING (${esc(truth.storyId)} — ${esc(truth.storySummary)})` : "Background"}</div>`
+    : "";
+
+  els.inspector.innerHTML = `
+    <div class="inspector-grid">
+      <div>
+        <div class="mono" style="font-size:11px;color:var(--muted)">${esc(id)} · ${fmtTime(item.publishedAtEpochMs)}</div>
+        <div style="font-size:14px;font-weight:700;margin:4px 0 6px">${esc(item.headline)}</div>
+        <div style="color:#c2ceec;line-height:1.45">${esc(item.article)}</div>
+        ${truthLine}
+      </div>
+      <div>
+        <div style="font-size:11px;text-transform:uppercase;letter-spacing:0.04em;color:var(--muted);margin-bottom:4px;">Decision Steps (${state.mode === "llm" ? "Vector + LLM" : "Vector-only"})</div>
+        ${stepsHtml}
+        ${llmHtml}
+      </div>
+    </div>
+  `;
+}
+
+async function loadInitialState() {
+  const res = await fetch("/api/state");
+  const data = await res.json();
+
+  state.articles.clear();
+  (data.articles || []).forEach((a) => state.articles.set(a.articleId, a));
+
+  state.groundTruth.clear();
+  Object.entries(data.groundTruth || {}).forEach(([k, v]) => state.groundTruth.set(k, v));
+
+  state.decisions.clear();
+  Object.values(data.decisions || {}).forEach((d) => state.decisions.set(d.articleId, d));
+
+  state.decisionsLlm.clear();
+  Object.values(data.decisionsLlm || {}).forEach((d) => state.decisionsLlm.set(d.articleId, d));
+
+  state.breakingAlerts.clear();
+  Object.values(data.breakingAlerts || {}).forEach((a) => state.breakingAlerts.set(a.articleId, a));
+
+  state.breakingLlmAlerts.clear();
+  Object.values(data.breakingLlmAlerts || {}).forEach((a) => state.breakingLlmAlerts.set(a.articleId, a));
+
+  state.categoriesByArticle.clear();
+  Object.entries(data.categoriesByArticle || {}).forEach(([id, cats]) => {
+    state.categoriesByArticle.set(id, [...cats]);
+  });
+
+  state.metrics = data.metrics || null;
+  state.metricsLlm = data.metricsLlm || null;
+  state.runStatus = data.runStatus || null;
+
+  renderRunStatus();
+  renderMetrics();
+  refreshAllTokens(false);
+}
+
+function connectSse() {
+  const es = new EventSource("/events");
+  es.onopen = () => els.connDot.classList.add("connected");
+  es.onerror = () => els.connDot.classList.remove("connected");
+
+  es.addEventListener("article", (e) => {
+    const item = JSON.parse(e.data);
+    state.articles.set(item.articleId, item);
+    renderRunStatus();
+    renderMetrics();
+    upsertToken(item.articleId, true);
+  });
+
+  es.addEventListener("groundTruth", (e) => {
+    const gt = JSON.parse(e.data);
+    state.groundTruth.set(gt.articleId, gt);
+    upsertToken(gt.articleId, false);
+  });
+
+  es.addEventListener("decision", (e) => {
+    const d = JSON.parse(e.data);
+    state.decisions.set(d.articleId, d);
+    if (state.mode === "vector") upsertToken(d.articleId, true);
+  });
+
+  es.addEventListener("decisionLlm", (e) => {
+    const d = JSON.parse(e.data);
+    state.decisionsLlm.set(d.articleId, d);
+    if (state.mode === "llm") upsertToken(d.articleId, true);
+  });
+
+  es.addEventListener("breaking", (e) => {
+    const a = JSON.parse(e.data);
+    state.breakingAlerts.set(a.articleId, a);
+    if (state.mode === "vector") upsertToken(a.articleId, true);
+  });
+
+  es.addEventListener("breakingLlm", (e) => {
+    const a = JSON.parse(e.data);
+    state.breakingLlmAlerts.set(a.articleId, a);
+    if (state.mode === "llm") upsertToken(a.articleId, true);
+  });
+
+  es.addEventListener("routed", (e) => {
+    const r = JSON.parse(e.data);
+    const cats = state.categoriesByArticle.get(r.articleId) || [];
+    if (!cats.includes(r.category)) {
+      cats.push(r.category);
+      state.categoriesByArticle.set(r.articleId, cats);
+      upsertToken(r.articleId, false);
+    }
+  });
+
+  es.addEventListener("metrics", (e) => {
+    state.metrics = JSON.parse(e.data);
+    renderMetrics();
+  });
+
+  es.addEventListener("metricsLlm", (e) => {
+    state.metricsLlm = JSON.parse(e.data);
+    renderMetrics();
+  });
+
+  es.addEventListener("runStatus", (e) => {
+    state.runStatus = JSON.parse(e.data);
+    renderRunStatus();
+  });
+
+  es.addEventListener("cleared", () => {
+    state.articles.clear();
+    state.groundTruth.clear();
+    state.decisions.clear();
+    state.decisionsLlm.clear();
+    state.breakingAlerts.clear();
+    state.breakingLlmAlerts.clear();
+    state.categoriesByArticle.clear();
+    state.tokenEls.clear();
+    state.tokenStage.clear();
+    state.metrics = null;
+    state.metricsLlm = null;
+    state.runStatus = null;
+    state.selectedArticleId = null;
+    els.laneGenerated.innerHTML = "";
+    els.laneClassified.innerHTML = "";
+    els.laneBreaking.innerHTML = "";
+    renderRunStatus();
+    renderMetrics();
+    updateCounts();
+    renderInspector();
+  });
+}
+
+els.modeSelect.addEventListener("change", (e) => {
+  state.mode = e.target.value;
+  renderMetrics();
+  refreshAllTokens(false);
+});
+
+els.toggleTruth.addEventListener("change", (e) => {
+  state.showGroundTruth = e.target.checked;
+  state.articles.forEach((_, id) => upsertToken(id, false));
+  renderInspector();
+});
+
+els.btnClear.addEventListener("click", async () => {
+  await fetch("/api/clear", { method: "POST" });
+});
+
+loadInitialState().then(connectSse);
