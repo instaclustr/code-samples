@@ -61,6 +61,25 @@ public final class NewsGeneratorProducerMain {
         "eyewitness accounts and recovery timeline update"
     );
 
+    private static final List<String> REGIONS = List.of(
+        "North America",
+        "Latin America (LATAM)",
+        "Europe",
+        "UK & Ireland",
+        "Nordics",
+        "DACH (Germany, Austria, Switzerland)",
+        "Middle East & North Africa (MENA)",
+        "Sub-Saharan Africa",
+        "South Asia",
+        "East Asia",
+        "Southeast Asia (ASEAN)",
+        "Australia & New Zealand (ANZ)",
+        "Central Asia",
+        "Caribbean",
+        "Balkans",
+        "International"
+    );
+
     public static void main(String[] args) throws Exception {
         String bootstrap = env("KAFKA_BOOTSTRAP_SERVERS", "localhost:9092");
         int totalMinutes = Integer.parseInt(env("DEMO_MINUTES", "6"));
@@ -179,7 +198,12 @@ public final class NewsGeneratorProducerMain {
 
     private static NewsItem generateRandomArticle(OllamaClient ollama, String articleId, Random rng) {
         String primary = NewsCategories.ALL.get(rng.nextInt(NewsCategories.ALL.size()));
+        String region = REGIONS.get(rng.nextInt(REGIONS.size()));
+        String setting = "International".equals(region)
+            ? "Set it as an international story spanning multiple countries, naming specific cities, organisations, and details. "
+            : "Set it in " + region + ", naming specific local cities, institutions, agencies, or people a reporter in that region would include. ";
         String prompt = "Write a short, realistic, standalone news article in the category '" + primary + "'. "
+            + setting
             + "Keep the article body concise (40 to 80 words). "
             + "Pick 1 or 2 categories strictly from this list: " + String.join(", ", NewsCategories.ALL) + ". "
             + "Respond ONLY with JSON: {\"headline\": \"...\", \"categories\": [\"...\"], \"article\": \"...\"}";

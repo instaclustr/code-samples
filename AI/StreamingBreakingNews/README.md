@@ -3,7 +3,7 @@
 A local, end-to-end streaming AI demo built with **Apache Kafka**, **Kafka Streams**, **Ollama (`llama3` + `nomic-embed-text`)**, and a zero-dependency **live Web GUI**.
 
 It demonstrates:
-1. **Synthetic streaming news generation** using a local LLM (`llama3:latest`), mixing quiet background news with time-compressed **breaking-news bursts**.
+1. **Synthetic streaming news generation** using a local LLM (`llama3:latest`), mixing quiet background news with time-compressed **breaking-news bursts**. Each background article is grounded in a random region (for example Nairobi, the MENA region, or "International") so it reads as a distinct local story rather than a generic template.
 2. **Content-based routing** in Kafka Streams, dynamically fanning out each article to its matching `news.<category>` topics (20 canonical categories).
 3. **Embedded vector search inside Kafka Streams (Option A)** using a RocksDB state store (`breaking-window-store`) and exact cosine similarity over a 2-minute sliding window—with **retroactive alerting** for the first articles in a breaking cluster.
 4. **"No cheating" accuracy evaluation** using a physically separate `news-ground-truth` topic that the detector never reads.
@@ -181,7 +181,7 @@ Open four terminals (or run with `java -cp "$DEMO_CP" <MainClass>`):
      mvn -q exec:java -Dexec.mainClass=local.newsdemo.NewsGeneratorProducerMain
    ```
 
-### Side-by-Side A/B Run (Vector-Only vs. Vector + LLM Verify)
+### Vector-Only vs. Vector + LLM Verify A/B Run
 
 Start a second `NewsStreamsApplication` in an extra terminal alongside Terminal 1 before starting the generator:
 
@@ -385,6 +385,7 @@ Both views (`/` and `/lanes`) include a **Backend** dropdown in the top bar (`PO
 - The dropdown is disabled while a run is active.
 - The **Detector view** dropdown follows the Backend, so it only offers views that have data for the selected backend. In single-backend mode (RocksDB, Qdrant, pgvector or OpenSearch) it offers **Primary (`news-breaking`)** and **Vector + LLM verify (`news-breaking-llm`)**. In **All 4 (side-by-side)** mode it offers **RocksDB (`news-breaking`)**, **Qdrant**, **pgvector** and **OpenSearch**, and the LLM verifier is not offered because the side-by-side run doesn't start an LLM detector. Changing the backend rebuilds the dropdown, and if the current view isn't valid for the new backend it falls back to the primary view. This matters because a view with no matching run shows stories in the Generated column only, since nothing writes to its breaking topic.
 - In **All 4 (side-by-side)** mode, **▶ Start** launches 4 Kafka Streams detectors on the same `news-unsorted` stream (`news-breaking` for RocksDB, `news-breaking-qdrant` for Qdrant, `news-breaking-pgvector` for pgvector, `news-breaking-opensearch` for OpenSearch). The KPI comparison card automatically switches to show **RocksDB · Qdrant · pgvec · OS** F1 scores side by side, and the **Detector view** dropdown lets you inspect any backend's decisions and alerts.
+- **When the LLM verifier runs:** In **single-backend mode** (`RocksDB`, `Qdrant`, `pgvector`, or `OpenSearch`), **▶ Start** launches 2 detectors: the primary vector-only detector (`news-breaking`) and a second Stage-2 LLM verifier (`news-breaking-llm`, `BREAKING_LLM_VERIFY=true`). In **All 4 (side-by-side)** mode, **▶ Start** launches 4 vector-only detectors—one per backend—and does **not** start an LLM verifier (so the LLM metrics show 0% and are ignored in that mode).
 - **Backend health checks & preflight status (`BackendHealthChecker`, `GET /api/backends/health`):**
   - The **Vector store** pill in the top bar (next to the title and run-status pill) turns **green** (`● Vector store: …`) when the selected backend(s) are healthy, or **red** (`● Vector store: … (<name> down)`) when any required backend is unreachable or misconfigured. Hovering shows the status of all 4 backends (`✓` / `✗` + detail); **clicking the pill** re-runs the health checks on demand.
   - Each option in the **Backend** dropdown is annotated with `✓` or `✗ (down)`, and **All 4 (side-by-side)** shows how many backends are ready (e.g. `All 4 (side-by-side) — 4/4 ready`).
@@ -396,7 +397,7 @@ Both views have run buttons in the top bar, so a demo can be started from the br
 
 | Button | What it does |
 |---|---|
-| **▶ Start** | Starts both Kafka Streams detectors (vector-only and vector + LLM) if they are not already running, waits until they are `RUNNING`, then launches the generator for a 4-minute run at 12 articles/min. Start is disabled while a run is active. |
+| **▶ Start** | Runs backend health preflight checks, starts the required Kafka Streams detectors if they are not already running (2 detectors in single-backend mode: vector-only + vector + LLM; or 4 vector-only detectors in All 4 mode, with no LLM verifier), waits until they are `RUNNING`, then launches the generator for a 4-minute run at 12 articles/min. Start is disabled while a run is active. |
 | **❚❚ Pause / ▶ Resume** | Suspends the generator process with `SIGSTOP` and resumes it with `SIGCONT`. No new articles are published while paused; the detectors keep processing what is already in the topics. |
 | **■ Stop** | Terminates the generator immediately and publishes `STOPPED` to `news-run-status`. The run-status pill turns red. |
 | **↺ Reset** | Returns to a clean slate. After a confirmation prompt, it stops the generator and both detectors, deletes every record from all demo topics (including `news-ground-truth` and `news-run-status`), and clears the view. The next Start begins from empty topics with fresh detector state. |
@@ -496,6 +497,17 @@ On a clean 4-minute run (`DEMO_MINUTES=4`, `ARTICLES_PER_MINUTE=12`, 48 articles
 - All 3 false positives came from generic background `crime` articles generated by `llama3` (e.g., *"Local Man Arrested for String of Burglaries"* / *"Armed Robberies"* / *"Burglary"*) that scored `~0.875` cosine similarity with each other (vs. `~0.93–0.96` for true breaking bursts).
 - With the current verification prompt, `llama3` also confirmed those generic burglary articles as a single event—showing why A/B testing against ground truth is valuable before assuming an LLM verifier automatically fixes false positives.
 
+**Regional background prompts (current generator, `All 4 (side-by-side)`, 4-minute run, 48 articles, 2 breaking bursts):**
+
+| Backend | TP | FP | FN | TN | Precision | Recall | F1 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| RocksDB (exact) | 8 | 0 | 0 | 40 | 100.0% | 100.0% | 100.0% |
+| Qdrant | 8 | 0 | 0 | 40 | 100.0% | 100.0% | 100.0% |
+| pgvector | 8 | 0 | 0 | 40 | 100.0% | 100.0% | 100.0% |
+| OpenSearch | 8 | 0 | 0 | 40 | 100.0% | 100.0% | 100.0% |
+
+The background articles now name a region and local places, for example *"Kenyan Police Arrest Suspects in Theft of Medical Supplies from Nairobi Hospital"*. The change was motivated by a small offline test with `llama3` and `nomic-embed-text`, using one article per city across 8 cities in each arm. Mean pairwise similarity among background crime stories fell from `0.840` with no location, to `0.720` with a city name, to `0.670` with city-level local detail (only 1 of 28 pairs stayed above the `0.75` threshold, against 27 of 28 with no location). Burst articles about one event still scored `0.865–0.938` with local detail, so clustering held. This is a single run with two breaking stories, so the 100% scores are one sample rather than a benchmark. Runs vary, and more runs are needed before drawing firm conclusions.
+
 **Live 3-way backend comparison (`All 3 (side-by-side)`, 2-minute run, 24 articles, 1 breaking burst of 4 articles):**
 
 | Backend | Decisions | Breaking Alerts | TP | FP | FN | F1 |
@@ -514,14 +526,14 @@ All three backends agreed on the exact same 4 breaking article IDs. At demo wind
 
 | Area | Files | Lines |
 |---|---:|---:|
-| Java main code | 27 | 3,531 |
+| Java main code | 27 | 3,561 |
 | Java unit test | 1 | 151 |
 | Web GUI (JS, CSS, HTML) | 5 | 2,740 |
 | Bash topic script | 1 | 51 |
-| **Total source** | | **6,473** |
+| **Total source** | | **6,503** |
 | `pom.xml` | 1 | 84 |
 
-Line counts include comments and blank lines. The largest Java files are `DemoDashboardServerMain.java` (671), `DemoRunController.java` (374) and `NewsGeneratorProducerMain.java` (271). `OpenSearchVectorWindowStore.java` (258), `QdrantVectorWindowStore.java` (237), `PgVectorWindowStore.java` (219) and `BreakingNewsProcessor.java` (219) hold the vector-search backends and processor logic.
+Line counts include comments and blank lines. The largest Java files are `DemoDashboardServerMain.java` (671), `DemoRunController.java` (374) and `NewsGeneratorProducerMain.java` (295). `OpenSearchVectorWindowStore.java` (258), `QdrantVectorWindowStore.java` (237), `PgVectorWindowStore.java` (219) and `BreakingNewsProcessor.java` (219) hold the vector-search backends and processor logic.
 
 **How complex is the Kafka Streams DSL part?**
 
