@@ -28,8 +28,9 @@ public final class NewsStreamsApplication {
         boolean enableRouting = Boolean.parseBoolean(env("ENABLE_CATEGORY_ROUTING", "true"));
 
         OllamaClient ollama = OllamaClient.fromEnv();
+        VectorStoreFactory vectorStore = VectorStoreFactory.fromEnv(appId);
         Topology topology = NewsRoutingTopology.build(
-            ollama, windowMs, threshold, minCluster, breakingTopic, traceTopic, enableRouting
+            ollama, windowMs, threshold, minCluster, breakingTopic, traceTopic, enableRouting, vectorStore
         );
 
         Properties props = new Properties();
@@ -37,8 +38,8 @@ public final class NewsStreamsApplication {
         props.put(StreamsConfig.BOOTSTRAP_SERVERS_CONFIG, bootstrap);
         props.put(ConsumerConfig.AUTO_OFFSET_RESET_CONFIG, env("STREAMS_OFFSET_RESET", "latest"));
 
-        LOG.info("Starting {} (bootstrap={}, windowMs={}, similarityThreshold={}, minCluster={})",
-            appId, bootstrap, windowMs, threshold, minCluster);
+        LOG.info("Starting {} (bootstrap={}, windowMs={}, similarityThreshold={}, minCluster={}, vectorStore={})",
+            appId, bootstrap, windowMs, threshold, minCluster, vectorStore.name());
         LOG.info("\n{}", topology.describe());
 
         KafkaStreams streams = new KafkaStreams(topology, props);

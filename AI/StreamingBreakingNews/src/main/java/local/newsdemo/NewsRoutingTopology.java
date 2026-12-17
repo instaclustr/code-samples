@@ -54,6 +54,23 @@ public final class NewsRoutingTopology {
         String traceTopic,
         boolean enableCategoryRouting
     ) {
+        return build(
+            embeddingService, windowMs, similarityThreshold, minClusterSize,
+            breakingTopic, traceTopic, enableCategoryRouting, VectorStoreFactory.rocksDb()
+        );
+    }
+
+    /** Full form: the vector-window backend is supplied by {@code vectorStore} (RocksDB or Qdrant, etc.). */
+    public static Topology build(
+        EmbeddingService embeddingService,
+        long windowMs,
+        double similarityThreshold,
+        int minClusterSize,
+        String breakingTopic,
+        String traceTopic,
+        boolean enableCategoryRouting,
+        VectorStoreFactory vectorStore
+    ) {
         StreamsBuilder builder = new StreamsBuilder();
 
         JsonSerde<NewsItem> newsSerde = new JsonSerde<>(NewsItem.class);
@@ -61,13 +78,15 @@ public final class NewsRoutingTopology {
         JsonSerde<BreakingNewsAlert> alertSerde = new JsonSerde<>(BreakingNewsAlert.class);
         JsonSerde<DetectorDecision> decisionSerde = new JsonSerde<>(DetectorDecision.class);
 
-        builder.addStateStore(
-            Stores.keyValueStoreBuilder(
-                Stores.persistentKeyValueStore(BreakingNewsProcessor.STORE_NAME),
-                Serdes.String(),
-                windowSerde
-            )
-        );
+        if (vectorStore.needsKafkaStateStore()) {
+            builder.addStateStore(
+                Stores.keyValueStoreBuilder(
+                    Stores.persistentKeyValueStore(BreakingNewsProcessor.STORE_NAME),
+                    Serdes.String(),
+                    windowSerde
+                )
+            );
+        }
 
         KStream<String, NewsItem> unsorted = builder.stream(
             NewsCategories.UNSORTED_TOPIC,
@@ -98,9 +117,13 @@ public final class NewsRoutingTopology {
         }
 
         // Branch 2: Embedded vector-search breaking-news detector -> breakingTopic + traceTopic
+        String[] storeNames = vectorStore.needsKafkaStateStore()
+            ? new String[] {BreakingNewsProcessor.STORE_NAME}
+            : new String[0];
         KStream<String, DetectorOutput> detectorStream = unsorted.process(
-            () -> new BreakingNewsProcessor(embeddingService, windowMs, similarityThreshold, minClusterSize),
-            BreakingNewsProcessor.STORE_NAME
+            () -> new BreakingNewsProcessor(
+                embeddingService, vectorStore, windowMs, similarityThreshold, minClusterSize),
+            storeNames
         );
 
         detectorStream

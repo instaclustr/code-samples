@@ -7,11 +7,18 @@ const state = {
   groundTruth: new Map(),
   decisions: new Map(),
   decisionsLlm: new Map(),
+  decisionsQdrant: new Map(),
+  decisionsPgvector: new Map(),
   breakingAlerts: new Map(),
   breakingLlmAlerts: new Map(),
+  breakingQdrantAlerts: new Map(),
+  breakingPgvectorAlerts: new Map(),
   categoriesByArticle: new Map(),
   metrics: null,
   metricsLlm: null,
+  metricsQdrant: null,
+  metricsPgvector: null,
+  vectorBackend: null,
   runStatus: null,
   // Keyed DOM elements so cards move smoothly between lanes without rebuilding
   tokenEls: new Map(),
@@ -23,10 +30,13 @@ const state = {
 const els = {
   connDot: document.getElementById("conn-dot"),
   runStatusPill: document.getElementById("run-status-pill"),
+  backendPill: document.getElementById("backend-pill"),
+  tracePill: document.getElementById("trace-pill"),
   runBtnStart: document.getElementById("btn-run-start"),
   runBtnPause: document.getElementById("btn-run-pause"),
   runBtnStop: document.getElementById("btn-run-stop"),
   runBtnReset: document.getElementById("btn-run-reset"),
+  backendSelect: document.getElementById("backend-select"),
   modeSelect: document.getElementById("mode-select"),
   holdSelect: document.getElementById("hold-select"),
   toggleTruth: document.getElementById("toggle-truth"),
@@ -48,15 +58,24 @@ const els = {
 };
 
 function activeDecisions() {
-  return state.mode === "llm" ? state.decisionsLlm : state.decisions;
+  if (state.mode === "llm") return state.decisionsLlm;
+  if (state.mode === "qdrant") return state.decisionsQdrant;
+  if (state.mode === "pgvector") return state.decisionsPgvector;
+  return state.decisions;
 }
 
 function activeBreaking() {
-  return state.mode === "llm" ? state.breakingLlmAlerts : state.breakingAlerts;
+  if (state.mode === "llm") return state.breakingLlmAlerts;
+  if (state.mode === "qdrant") return state.breakingQdrantAlerts;
+  if (state.mode === "pgvector") return state.breakingPgvectorAlerts;
+  return state.breakingAlerts;
 }
 
 function activeMetrics() {
-  return state.mode === "llm" ? state.metricsLlm : state.metrics;
+  if (state.mode === "llm") return state.metricsLlm;
+  if (state.mode === "qdrant") return state.metricsQdrant;
+  if (state.mode === "pgvector") return state.metricsPgvector;
+  return state.metrics;
 }
 
 function esc(str) {
@@ -122,12 +141,28 @@ function renderMetrics() {
   const m = activeMetrics();
   const v = state.metrics;
   const l = state.metricsLlm;
-  els.breakingPill.textContent = state.mode === "llm" ? "news-breaking-llm" : "news-breaking";
+  const q = state.metricsQdrant;
+  const p = state.metricsPgvector;
+  const topicNames = {
+    vector: "news-breaking",
+    llm: "news-breaking-llm",
+    qdrant: "news-breaking-qdrant",
+    pgvector: "news-breaking-pgvector",
+  };
+  els.breakingPill.textContent = topicNames[state.mode] || "news-breaking";
 
-  if (v && l && l.articlesSeen > 0 && (v.tp + v.fp + l.tp + l.fp) > 0) {
+  const hasSideBySide = (state.vectorBackend?.id === "all")
+    || state.decisionsQdrant.size > 0
+    || state.decisionsPgvector.size > 0;
+  if (hasSideBySide) {
+    const rTxt = v ? fmtPct(v.f1) : "—";
+    const qTxt = q ? fmtPct(q.f1) : "—";
+    const pTxt = p ? fmtPct(p.f1) : "—";
+    els.kpiLlmAb.textContent = `RocksDB ${rTxt} · Qdrant ${qTxt} · pgvec ${pTxt}`;
+  } else if (v && l && l.articlesSeen > 0 && (v.tp + v.fp + l.tp + l.fp) > 0) {
     els.kpiLlmAb.textContent = `Vector F1 ${fmtPct(v.f1)} · LLM F1 ${fmtPct(l.f1)}`;
   } else {
-    els.kpiLlmAb.textContent = "Waiting for LLM run…";
+    els.kpiLlmAb.textContent = "Waiting for run…";
   }
 
   if (!m || m.articlesSeen === 0) {
@@ -312,9 +347,20 @@ function renderInspector() {
   `;
 }
 
+// Shows which window storage/search backend the detectors are using (from /api/state).
+function applyVectorBackend(info) {
+  if (!info) return;
+  state.vectorBackend = info;
+  els.backendPill.textContent = `Vector store: ${info.label}`;
+  els.backendPill.title = `Window storage and similarity search backend (VECTOR_BACKEND=${info.id})`;
+  els.tracePill.textContent = `news.<category> + ${info.label} window`;
+  if (els.backendSelect) els.backendSelect.value = info.id;
+}
+
 async function loadInitialState() {
   const res = await fetch("/api/state");
   const data = await res.json();
+  applyVectorBackend(data.vectorBackend);
 
   state.articles.clear();
   (data.articles || []).forEach((a) => state.articles.set(a.articleId, a));
@@ -328,11 +374,23 @@ async function loadInitialState() {
   state.decisionsLlm.clear();
   Object.values(data.decisionsLlm || {}).forEach((d) => state.decisionsLlm.set(d.articleId, d));
 
+  state.decisionsQdrant.clear();
+  Object.values(data.decisionsQdrant || {}).forEach((d) => state.decisionsQdrant.set(d.articleId, d));
+
+  state.decisionsPgvector.clear();
+  Object.values(data.decisionsPgvector || {}).forEach((d) => state.decisionsPgvector.set(d.articleId, d));
+
   state.breakingAlerts.clear();
   Object.values(data.breakingAlerts || {}).forEach((a) => state.breakingAlerts.set(a.articleId, a));
 
   state.breakingLlmAlerts.clear();
   Object.values(data.breakingLlmAlerts || {}).forEach((a) => state.breakingLlmAlerts.set(a.articleId, a));
+
+  state.breakingQdrantAlerts.clear();
+  Object.values(data.breakingQdrantAlerts || {}).forEach((a) => state.breakingQdrantAlerts.set(a.articleId, a));
+
+  state.breakingPgvectorAlerts.clear();
+  Object.values(data.breakingPgvectorAlerts || {}).forEach((a) => state.breakingPgvectorAlerts.set(a.articleId, a));
 
   state.categoriesByArticle.clear();
   Object.entries(data.categoriesByArticle || {}).forEach(([id, cats]) => {
@@ -341,6 +399,8 @@ async function loadInitialState() {
 
   state.metrics = data.metrics || null;
   state.metricsLlm = data.metricsLlm || null;
+  state.metricsQdrant = data.metricsQdrant || null;
+  state.metricsPgvector = data.metricsPgvector || null;
   state.runStatus = data.runStatus || null;
 
   renderRunStatus();
@@ -414,6 +474,47 @@ function connectSse() {
     renderMetrics();
   });
 
+  es.addEventListener("decisionQdrant", (e) => {
+    const d = JSON.parse(e.data);
+    state.decisionsQdrant.set(d.articleId, d);
+    if (state.mode === "qdrant") upsertToken(d.articleId, true);
+    renderMetrics();
+  });
+
+  es.addEventListener("decisionPgvector", (e) => {
+    const d = JSON.parse(e.data);
+    state.decisionsPgvector.set(d.articleId, d);
+    if (state.mode === "pgvector") upsertToken(d.articleId, true);
+    renderMetrics();
+  });
+
+  es.addEventListener("breakingQdrant", (e) => {
+    const a = JSON.parse(e.data);
+    state.breakingQdrantAlerts.set(a.articleId, a);
+    if (state.mode === "qdrant") upsertToken(a.articleId, true);
+  });
+
+  es.addEventListener("breakingPgvector", (e) => {
+    const a = JSON.parse(e.data);
+    state.breakingPgvectorAlerts.set(a.articleId, a);
+    if (state.mode === "pgvector") upsertToken(a.articleId, true);
+  });
+
+  es.addEventListener("metricsQdrant", (e) => {
+    state.metricsQdrant = JSON.parse(e.data);
+    renderMetrics();
+  });
+
+  es.addEventListener("metricsPgvector", (e) => {
+    state.metricsPgvector = JSON.parse(e.data);
+    renderMetrics();
+  });
+
+  es.addEventListener("backendChanged", (e) => {
+    applyVectorBackend(JSON.parse(e.data));
+    renderMetrics();
+  });
+
   es.addEventListener("runStatus", (e) => {
     state.runStatus = JSON.parse(e.data);
     renderRunStatus();
@@ -424,8 +525,12 @@ function connectSse() {
     state.groundTruth.clear();
     state.decisions.clear();
     state.decisionsLlm.clear();
+    state.decisionsQdrant.clear();
+    state.decisionsPgvector.clear();
     state.breakingAlerts.clear();
     state.breakingLlmAlerts.clear();
+    state.breakingQdrantAlerts.clear();
+    state.breakingPgvectorAlerts.clear();
     state.categoriesByArticle.clear();
     state.tokenEls.clear();
     state.tokenStage.clear();
@@ -434,6 +539,8 @@ function connectSse() {
     state.pendingTimers.clear();
     state.metrics = null;
     state.metricsLlm = null;
+    state.metricsQdrant = null;
+    state.metricsPgvector = null;
     state.runStatus = null;
     state.selectedArticleId = null;
     els.laneGenerated.innerHTML = "";
@@ -480,7 +587,35 @@ function updateRunButtons() {
   els.runBtnStop.disabled = runBusy || !active;
   els.runBtnReset.disabled = runBusy;
   els.runBtnReset.textContent = runBusy ? "Resetting…" : "↺ Reset";
+  if (els.backendSelect) els.backendSelect.disabled = runBusy || active;
 }
+
+els.backendSelect.addEventListener("change", async (e) => {
+  const next = e.target.value;
+  runBusy = true;
+  updateRunButtons();
+  try {
+    const res = await fetch("/api/backend", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ backend: next }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      alert(data.error || "Failed to switch backend");
+      if (state.vectorBackend) els.backendSelect.value = state.vectorBackend.id;
+    } else {
+      applyVectorBackend(data);
+      renderMetrics();
+    }
+  } catch (err) {
+    alert(`Failed to switch backend: ${err}`);
+    if (state.vectorBackend) els.backendSelect.value = state.vectorBackend.id;
+  } finally {
+    runBusy = false;
+    updateRunButtons();
+  }
+});
 
 async function runCommand(action, body) {
   runBusy = true;

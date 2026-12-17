@@ -135,6 +135,7 @@
         <span class="pulse-dot" id="conn-dot"></span>
         <h1>Pipeline Lane View</h1>
         <span class="run-pill idle" id="run-status-pill">IDLE</span>
+        <span class="topic-pill" id="backend-pill" title="Window storage and similarity search backend (VECTOR_BACKEND)">Vector store: loading&hellip;</span>
       </div>
       <p class="subtitle">
         Watch stories move left &rarr; right from <code>news-unsorted</code> &rarr; <strong>Classified &amp; Routed</strong> &rarr; <code>news-breaking</code>
@@ -146,11 +147,22 @@
       <button id="btn-run-pause" class="btn-secondary" disabled>&#10074;&#10074; Pause</button>
       <button id="btn-run-stop" class="btn-secondary" disabled>&#9632; Stop</button>
       <button id="btn-run-reset" class="btn-danger" title="Stop everything and delete all demo topic data, returning to a clean slate">&#8634; Reset</button>
+      <label class="toggle" title="Choose which vector search backend the detectors use. Changing this stops warm detectors so the next Start launches the new backend.">
+        <span>Backend:</span>
+        <select id="backend-select" class="mode-select">
+          <option value="rocksdb">RocksDB (exact)</option>
+          <option value="qdrant">Qdrant</option>
+          <option value="pgvector">PostgreSQL + pgvector</option>
+          <option value="all">All 3 (side-by-side)</option>
+        </select>
+      </label>
       <label class="toggle">
         <span>Detector view:</span>
         <select id="mode-select" class="mode-select">
-          <option value="vector">Vector-only (news-breaking)</option>
+          <option value="vector">Primary (news-breaking)</option>
           <option value="llm">Vector + LLM verify (news-breaking-llm)</option>
+          <option value="qdrant">Qdrant (news-breaking-qdrant)</option>
+          <option value="pgvector">pgvector (news-breaking-pgvector)</option>
         </select>
       </label>
       <label class="toggle" title="Minimum time a live story stays in the Generated lane before sliding to Classified">
@@ -216,7 +228,7 @@
       <div class="panel-header">
         <div>
           <h2>2. Classified &amp; Routed</h2>
-          <span class="topic-pill" id="trace-pill">news.&lt;category&gt; + RocksDB window</span>
+          <span class="topic-pill" id="trace-pill">news.&lt;category&gt; + vector window</span>
         </div>
         <span class="count-badge" id="count-stage-2">0</span>
       </div>

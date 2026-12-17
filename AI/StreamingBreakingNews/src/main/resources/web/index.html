@@ -13,9 +13,10 @@
         <span class="pulse-dot" id="conn-dot"></span>
         <h1>AI Streaming News &amp; Breaking Detector</h1>
         <span class="run-pill idle" id="run-status-pill">IDLE</span>
+        <span class="topic-pill" id="backend-pill" title="Window storage and similarity search backend (VECTOR_BACKEND)">Vector store: loading&hellip;</span>
       </div>
       <p class="subtitle">
-        Local Llama3 Generator &rarr; <code>news-unsorted</code> &rarr; Kafka Streams (20 Category Topics + Embedded RocksDB Vector Search) &rarr; <code>news-breaking</code>
+        Local Llama3 Generator &rarr; <code>news-unsorted</code> &rarr; Kafka Streams (20 Category Topics + <span id="backend-label">Embedded Vector Search</span>) &rarr; <code>news-breaking</code>
       </p>
     </div>
 
@@ -24,11 +25,22 @@
       <button id="btn-run-pause" class="btn-secondary" disabled>&#10074;&#10074; Pause</button>
       <button id="btn-run-stop" class="btn-secondary" disabled>&#9632; Stop</button>
       <button id="btn-run-reset" class="btn-danger" title="Stop everything and delete all demo topic data, returning to a clean slate">&#8634; Reset</button>
-      <label class="toggle" title="Choose which detector's decisions and breaking alerts the columns show. Both are always scored in the KPI bar.">
+      <label class="toggle" title="Choose which vector search backend the detectors use. Changing this stops warm detectors so the next Start launches the new backend.">
+        <span>Backend:</span>
+        <select id="backend-select" class="mode-select">
+          <option value="rocksdb">RocksDB (exact)</option>
+          <option value="qdrant">Qdrant</option>
+          <option value="pgvector">PostgreSQL + pgvector</option>
+          <option value="all">All 3 (side-by-side)</option>
+        </select>
+      </label>
+      <label class="toggle" title="Choose which detector's decisions and breaking alerts the columns show. All active detectors are scored in the KPI bar.">
         <span>Detector view:</span>
         <select id="mode-select" class="mode-select">
-          <option value="vector">Vector-only (news-breaking)</option>
+          <option value="vector">Primary (news-breaking)</option>
           <option value="llm">Vector + LLM verify (news-breaking-llm)</option>
+          <option value="qdrant">Qdrant (news-breaking-qdrant)</option>
+          <option value="pgvector">pgvector (news-breaking-pgvector)</option>
         </select>
       </label>
       <label class="toggle" title="Ground truth lives on a separate Kafka topic (news-ground-truth) that the detector never reads.">

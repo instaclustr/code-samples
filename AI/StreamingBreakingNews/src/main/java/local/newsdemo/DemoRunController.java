@@ -55,6 +55,8 @@ final class DemoRunController {
     private int expectedArticles;
     private int totalMinutes;
     private boolean paused;
+    private String selectedBackend = VectorStoreFactory.backendId();
+    private String runningBackend = null;
 
     DemoRunController(
         String bootstrap,
@@ -151,6 +153,7 @@ final class DemoRunController {
         totalMinutes = 0;
 
         stopDetectors();
+        runningBackend = null;
         int purged = purgeDemoTopics();
         // Give the GUI consumer a moment to drain records it had already fetched before the purge.
         Thread.sleep(1500);
@@ -160,6 +163,31 @@ final class DemoRunController {
         Map<String, Object> result = status();
         result.put("purgedPartitions", purged);
         return result;
+    }
+
+    synchronized String selectedBackend() {
+        return selectedBackend;
+    }
+
+    synchronized Map<String, Object> setBackend(String backend) throws IOException, InterruptedException {
+        if (isGeneratorAlive()) {
+            throw new IllegalStateException("Stop the current run before changing the vector backend");
+        }
+        String norm = backend == null ? "" : backend.trim().toLowerCase();
+        if (!Set.of("rocksdb", "qdrant", "pgvector", "all").contains(norm)) {
+            throw new IllegalArgumentException("Unknown backend: " + backend);
+        }
+        if (!norm.equals(selectedBackend)) {
+            selectedBackend = norm;
+            runningBackend = null;
+            stopDetectors();
+            LOG.info("Switched vector backend to {} (detectors will relaunch on next Start)", selectedBackend);
+        }
+        Map<String, Object> m = new LinkedHashMap<>();
+        m.put("ok", true);
+        m.put("id", selectedBackend);
+        m.put("label", VectorStoreFactory.backendLabel(selectedBackend));
+        return m;
     }
 
     synchronized Map<String, Object> status() {
@@ -194,47 +222,73 @@ final class DemoRunController {
         ));
     }
 
-    /** Ensures both detectors are RUNNING, launching fresh ones (unique app IDs, latest offsets) if needed. */
+    /** Ensures the required detectors for {@code selectedBackend} are RUNNING, launching fresh ones if needed. */
     private void ensureDetectorsRunning() throws IOException, InterruptedException {
-        if (countStreamsProcesses() >= 2) {
-            LOG.info("Both Kafka Streams detectors already running; reusing them");
+        int needed = "all".equals(selectedBackend) ? 3 : 2;
+        if (selectedBackend.equals(runningBackend) && countStreamsProcesses() >= needed) {
+            LOG.info("Kafka Streams detectors for '{}' already running; reusing them", selectedBackend);
             return;
         }
-        LOG.info("Starting Kafka Streams detectors (vector-only + vector + LLM)");
-        new ProcessBuilder("pkill", "-f", "local.newsdemo.NewsStreamsApplication").start().waitFor();
-        Thread.sleep(1500);
-
+        stopDetectors();
         String ts = String.valueOf(System.currentTimeMillis() / 1000);
-        Path vectorLog = logDir.resolve("streams-vector-" + ts + ".log");
-        Path llmLog = logDir.resolve("streams-llm-" + ts + ".log");
+        List<Path> logs = new ArrayList<>();
 
-        ProcessBuilder vector = new ProcessBuilder(javaBinary(), "-cp", classpath, NewsStreamsApplication.class.getName());
-        vector.environment().put("KAFKA_BOOTSTRAP_SERVERS", bootstrap);
-        vector.environment().put("STREAMS_APP_ID", "ai-news-breaking-detector-" + ts);
-        vector.environment().put("STREAMS_OFFSET_RESET", "latest");
-        vector.redirectErrorStream(true);
-        vector.redirectOutput(vectorLog.toFile());
-        vector.start();
+        if ("all".equals(selectedBackend)) {
+            LOG.info("Starting all 3 vector-search detectors side-by-side (RocksDB + Qdrant + pgvector)");
+            logs.add(launchDetector(ts, "rocksdb", "ai-news-rocksdb-" + ts,
+                NewsCategories.BREAKING_TOPIC, NewsCategories.DETECTOR_TRACE_TOPIC, true, false));
+            logs.add(launchDetector(ts, "qdrant", "ai-news-qdrant-" + ts,
+                NewsCategories.BREAKING_QDRANT_TOPIC, NewsCategories.DETECTOR_TRACE_QDRANT_TOPIC, false, false));
+            logs.add(launchDetector(ts, "pgvector", "ai-news-pgvector-" + ts,
+                NewsCategories.BREAKING_PGVECTOR_TOPIC, NewsCategories.DETECTOR_TRACE_PGVECTOR_TOPIC, false, false));
+        } else {
+            LOG.info("Starting Kafka Streams detectors on '{}' (vector-only + vector + LLM)", selectedBackend);
+            logs.add(launchDetector(ts, selectedBackend, "ai-news-breaking-detector-" + ts,
+                NewsCategories.BREAKING_TOPIC, NewsCategories.DETECTOR_TRACE_TOPIC, true, false));
+            logs.add(launchDetector(ts, selectedBackend, "ai-news-llm-verify-" + ts,
+                NewsCategories.BREAKING_LLM_TOPIC, NewsCategories.DETECTOR_TRACE_LLM_TOPIC, false, true));
+        }
 
-        ProcessBuilder llm = new ProcessBuilder(javaBinary(), "-cp", classpath, NewsStreamsApplication.class.getName());
-        llm.environment().put("KAFKA_BOOTSTRAP_SERVERS", bootstrap);
-        llm.environment().put("STREAMS_APP_ID", "ai-news-llm-verify-" + ts);
-        llm.environment().put("STREAMS_OFFSET_RESET", "latest");
-        llm.environment().put("BREAKING_LLM_VERIFY", "true");
-        llm.environment().put("BREAKING_TOPIC", NewsCategories.BREAKING_LLM_TOPIC);
-        llm.environment().put("DETECTOR_TRACE_TOPIC", NewsCategories.DETECTOR_TRACE_LLM_TOPIC);
-        llm.environment().put("ENABLE_CATEGORY_ROUTING", "false");
-        llm.redirectErrorStream(true);
-        llm.redirectOutput(llmLog.toFile());
-        llm.start();
-
-        waitForRunning(vectorLog, llmLog);
+        waitForRunning(logs);
+        runningBackend = selectedBackend;
     }
 
-    private void waitForRunning(Path a, Path b) throws IOException, InterruptedException {
+    private Path launchDetector(
+        String ts,
+        String backend,
+        String appId,
+        String breakingTopic,
+        String traceTopic,
+        boolean enableRouting,
+        boolean llmVerify
+    ) throws IOException {
+        Path log = logDir.resolve("streams-" + backend + (llmVerify ? "-llm-" : "-") + ts + ".log");
+        ProcessBuilder pb = new ProcessBuilder(javaBinary(), "-cp", classpath, NewsStreamsApplication.class.getName());
+        pb.environment().put("KAFKA_BOOTSTRAP_SERVERS", bootstrap);
+        pb.environment().put("VECTOR_BACKEND", backend);
+        pb.environment().put("STREAMS_APP_ID", appId);
+        pb.environment().put("STREAMS_OFFSET_RESET", "latest");
+        pb.environment().put("BREAKING_TOPIC", breakingTopic);
+        pb.environment().put("DETECTOR_TRACE_TOPIC", traceTopic);
+        pb.environment().put("ENABLE_CATEGORY_ROUTING", String.valueOf(enableRouting));
+        pb.environment().put("BREAKING_LLM_VERIFY", String.valueOf(llmVerify));
+        pb.redirectErrorStream(true);
+        pb.redirectOutput(log.toFile());
+        pb.start();
+        return log;
+    }
+
+    private void waitForRunning(List<Path> logs) throws IOException, InterruptedException {
         long deadline = System.currentTimeMillis() + DETECTOR_READY_TIMEOUT_MS;
         while (System.currentTimeMillis() < deadline) {
-            if (logContains(a, "to RUNNING") && logContains(b, "to RUNNING")) {
+            boolean allReady = true;
+            for (Path log : logs) {
+                if (!logContains(log, "to RUNNING")) {
+                    allReady = false;
+                    break;
+                }
+            }
+            if (allReady) {
                 return;
             }
             Thread.sleep(500);
@@ -264,6 +318,10 @@ final class DemoRunController {
             NewsCategories.GROUND_TRUTH_TOPIC,
             NewsCategories.DETECTOR_TRACE_TOPIC,
             NewsCategories.DETECTOR_TRACE_LLM_TOPIC,
+            NewsCategories.BREAKING_QDRANT_TOPIC,
+            NewsCategories.DETECTOR_TRACE_QDRANT_TOPIC,
+            NewsCategories.BREAKING_PGVECTOR_TOPIC,
+            NewsCategories.DETECTOR_TRACE_PGVECTOR_TOPIC,
             NewsCategories.RUN_STATUS_TOPIC
         ));
         for (String cat : NewsCategories.ALL) {
