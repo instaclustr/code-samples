@@ -21,6 +21,10 @@ const state = {
 const els = {
   connDot: document.getElementById("conn-dot"),
   runStatusPill: document.getElementById("run-status-pill"),
+  runBtnStart: document.getElementById("btn-run-start"),
+  runBtnPause: document.getElementById("btn-run-pause"),
+  runBtnStop: document.getElementById("btn-run-stop"),
+  runBtnReset: document.getElementById("btn-run-reset"),
   toggleTruth: document.getElementById("toggle-truth"),
   modeSelect: document.getElementById("mode-select"),
   btnClear: document.getElementById("btn-clear"),
@@ -380,7 +384,8 @@ function renderBreaking() {
 function renderRunStatus() {
   const rs = state.runStatus;
   const seen = state.articles.size;
-  els.runStatusPill.classList.remove("idle", "live", "finished");
+  updateRunButtons();
+  els.runStatusPill.classList.remove("idle", "live", "paused", "stopped", "finished");
   if (!rs) {
     els.runStatusPill.classList.add("idle");
     els.runStatusPill.textContent = seen > 0 ? `LOADED · ${seen} articles` : "IDLE";
@@ -393,6 +398,12 @@ function renderRunStatus() {
     const total = rs.publishedArticles || seen;
     els.runStatusPill.classList.add("finished");
     els.runStatusPill.textContent = `FINISHED · ${total} / ${rs.expectedArticles} articles`;
+  } else if (rs.status === "PAUSED") {
+    els.runStatusPill.classList.add("paused");
+    els.runStatusPill.textContent = `PAUSED · ${seen} / ${rs.expectedArticles} articles`;
+  } else if (rs.status === "STOPPED") {
+    els.runStatusPill.classList.add("stopped");
+    els.runStatusPill.textContent = `STOPPED · ${seen} / ${rs.expectedArticles} articles`;
   } else {
     els.runStatusPill.classList.add("idle");
     els.runStatusPill.textContent = rs.status;
@@ -580,6 +591,56 @@ els.btnClear.addEventListener("click", async () => {
 els.btnClearCat.addEventListener("click", () => {
   state.selectedCategory = null;
   renderCategories();
+});
+
+// ----- Run controls (Start / Pause / Stop) -----
+let runBusy = false;
+
+function updateRunButtons() {
+  const s = state.runStatus?.status;
+  const active = s === "RUNNING" || s === "PAUSED";
+  const paused = s === "PAUSED";
+  els.runBtnStart.disabled = runBusy || active;
+  els.runBtnStart.textContent = runBusy && !active ? "Starting…" : "▶ Start";
+  els.runBtnPause.disabled = runBusy || !active;
+  els.runBtnPause.innerHTML = paused ? "&#9654; Resume" : "&#10074;&#10074; Pause";
+  els.runBtnStop.disabled = runBusy || !active;
+  els.runBtnReset.disabled = runBusy;
+  els.runBtnReset.textContent = runBusy ? "Resetting…" : "↺ Reset";
+}
+
+async function runCommand(action, body) {
+  runBusy = true;
+  updateRunButtons();
+  try {
+    const res = await fetch(`/api/run/${action}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: body ? JSON.stringify(body) : undefined,
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) alert(data.error || `Run ${action} failed`);
+  } catch (err) {
+    alert(`Run ${action} failed: ${err}`);
+  } finally {
+    runBusy = false;
+    updateRunButtons();
+  }
+}
+
+els.runBtnStart.addEventListener("click", () => runCommand("start", { minutes: 4, articlesPerMinute: 12 }));
+els.runBtnPause.addEventListener("click", () => {
+  const paused = state.runStatus?.status === "PAUSED";
+  runCommand(paused ? "resume" : "pause");
+});
+els.runBtnStop.addEventListener("click", () => runCommand("stop"));
+els.runBtnReset.addEventListener("click", () => {
+  const ok = confirm(
+    "Reset everything?\n\n" +
+    "This stops the generator and both detectors, and permanently deletes all demo topic data " +
+    "(articles, ground truth, decisions, routing, breaking alerts and run status). The view is cleared too."
+  );
+  if (ok) runCommand("reset");
 });
 
 loadInitialState().then(connectSse);

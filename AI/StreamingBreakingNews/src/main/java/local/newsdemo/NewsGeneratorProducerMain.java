@@ -83,7 +83,7 @@ public final class NewsGeneratorProducerMain {
             totalMinutes, articlesPerMinute, breakingEveryNMinutes, breakingCountPerBurst, mockMode);
 
         try (KafkaProducer<String, String> producer = new KafkaProducer<>(props)) {
-            String runId = "run-" + UUID.randomUUID().toString().substring(0, 8);
+            String runId = env("RUN_ID", "run-" + UUID.randomUUID().toString().substring(0, 8));
             int expectedArticles = totalMinutes * articlesPerMinute;
             int publishedCount = 0;
 

@@ -20,6 +20,10 @@
     </div>
 
     <div class="controls">
+      <button id="btn-run-start" class="btn-primary" title="Start a demo run: 4 minutes at 12 articles/min (detectors stay warm between runs)">&#9654; Start</button>
+      <button id="btn-run-pause" class="btn-secondary" disabled>&#10074;&#10074; Pause</button>
+      <button id="btn-run-stop" class="btn-secondary" disabled>&#9632; Stop</button>
+      <button id="btn-run-reset" class="btn-danger" title="Stop everything and delete all demo topic data, returning to a clean slate">&#8634; Reset</button>
       <label class="toggle" title="Choose which detector's decisions and breaking alerts the columns show. Both are always scored in the KPI bar.">
         <span>Detector view:</span>
         <select id="mode-select" class="mode-select">

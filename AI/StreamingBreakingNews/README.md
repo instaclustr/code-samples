@@ -93,6 +93,38 @@ It demonstrates:
   ```
   *(If `nomic-embed-text` is not pulled, `OllamaClient` automatically falls back to `llama3:latest` for embeddings.)*
 
+### Installing Kafka and Ollama (macOS, Homebrew)
+
+The steps below match the setup used to build and test this project. On Linux or Windows, use the official Ollama installer from [ollama.com](https://ollama.com) and the Apache Kafka quickstart at [kafka.apache.org](https://kafka.apache.org/quickstart) (KRaft mode, with `config/server.properties`).
+
+**1. Install and start Kafka (KRaft, single node):**
+
+```bash
+brew install kafka
+brew services start kafka
+
+# Confirm the broker answers on localhost:9092 (prints the topic list, which is empty on a fresh broker)
+kafka-topics --bootstrap-server localhost:9092 --list
+```
+
+Homebrew runs Kafka in KRaft mode (no ZooKeeper) with the config at `$(brew --prefix)/etc/kafka/server.properties`. The broker listens on `localhost:9092`, which is the default for every script in this project.
+
+**2. Install and start Ollama, then pull the models:**
+
+```bash
+brew install ollama
+brew services start ollama      # runs the Ollama server on http://localhost:11434
+
+# Confirm the server is up (returns a JSON list of installed models)
+curl http://localhost:11434/api/tags
+
+ollama pull llama3:latest       # ~4.7 GB, used for article generation and optional LLM verification
+ollama pull nomic-embed-text    # ~274 MB, used for embeddings
+ollama list                     # both models should be listed
+```
+
+Plan for roughly 5 GB of free disk space for the two models. Generation runs on the GPU when one is available (Apple Silicon included) and falls back to the CPU, which is slower. If you prefer not to run Ollama as a background service, `ollama serve` in a terminal does the same job.
+
 ---
 
 ## Setup & Build
@@ -170,6 +202,25 @@ The dashboard server (`DemoDashboardServerMain`) serves two views on `http://loc
 | **Pipeline Lane View** | `http://localhost:8080/lanes` | Presenting: stories visibly moving left to right through the pipeline |
 
 Both views share the same backend state, the same run-status pill, the Detector View dropdown, the Ground Truth toggle and the A/B KPI bar. Use the button in the top bar to switch between them.
+
+### Run Controls (Start / Pause / Stop)
+
+Both views have run buttons in the top bar, so a demo can be started from the browser without a terminal:
+
+| Button | What it does |
+|---|---|
+| **▶ Start** | Starts both Kafka Streams detectors (vector-only and vector + LLM) if they are not already running, waits until they are `RUNNING`, then launches the generator for a 4-minute run at 12 articles/min. Start is disabled while a run is active. |
+| **❚❚ Pause / ▶ Resume** | Suspends the generator process with `SIGSTOP` and resumes it with `SIGCONT`. No new articles are published while paused; the detectors keep processing what is already in the topics. |
+| **■ Stop** | Terminates the generator immediately and publishes `STOPPED` to `news-run-status`. The run-status pill turns red. |
+| **↺ Reset** | Returns to a clean slate. After a confirmation prompt, it stops the generator and both detectors, deletes every record from all demo topics (including `news-ground-truth` and `news-run-status`), and clears the view. The next Start begins from empty topics with fresh detector state. |
+
+Notes:
+
+- The detectors stay warm between runs. The first Start takes roughly 10–20 seconds while the Streams apps reach `RUNNING`; later Starts are immediate.
+- Start clears the dashboard view before the new run begins, but it does not touch the Kafka topics. Records from earlier runs stay in the topics, so the topics accumulate across runs. Use **Clear View** to empty the screen only, or **Reset** to wipe the screen and the Kafka topics. Reset is destructive and cannot be undone.
+- After **Stop**, the stopped run's cards stay on screen until the next Start or Clear View. Start is available again. Pause, Resume and Stop are disabled until a new run starts.
+- Run controls are served by the dashboard server (`POST /api/run/start`, `/api/run/pause`, `/api/run/resume`, `/api/run/stop`, `/api/run/reset`). Generator logs go to `$TMPDIR/news-demo-run/generator-<runId>.log`, and detector logs to `streams-vector-<ts>.log` and `streams-llm-<ts>.log` in the same folder.
+- The dashboard server must be running (`DemoDashboardServerMain`) and the Kafka broker and Ollama must be up, as in the normal demo setup.
 
 ### Pipeline Lane View (`/lanes`)
 
@@ -252,14 +303,14 @@ On a clean 4-minute run (`DEMO_MINUTES=4`, `ARTICLES_PER_MINUTE=12`, 48 articles
 
 | Area | Files | Lines |
 |---|---:|---:|
-| Java main code | 18 | 1,757 |
+| Java main code | 19 | 2,171 |
 | Java unit test | 1 | 96 |
-| Web GUI (JS 585, CSS 552, HTML 139) | 3 | 1,276 |
+| Web GUI (JS 1,165, CSS 597, HTML 390) | 5 | 2,152 |
 | Bash topic script | 1 | 47 |
-| **Total source** | | **3,176** |
+| **Total source** | | **4,466** |
 | `pom.xml` | 1 | 79 |
 
-Line counts include comments and blank lines. The largest Java files are `DemoDashboardServerMain.java` (467), `NewsGeneratorProducerMain.java` (271) and `BreakingNewsProcessor.java` (245).
+Line counts include comments and blank lines. The largest Java files are `DemoDashboardServerMain.java` (569), `DemoRunController.java` (312) and `NewsGeneratorProducerMain.java` (271). `BreakingNewsProcessor.java` (245) is the largest Kafka Streams processor.
 
 **How complex is the Kafka Streams DSL part?**
 

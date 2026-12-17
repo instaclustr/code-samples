@@ -1,5 +1,6 @@
 package local.newsdemo;
 
+import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.sun.net.httpserver.Headers;
 import com.sun.net.httpserver.HttpExchange;
@@ -9,6 +10,12 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Path;
+import java.util.concurrent.TimeUnit;
+import org.apache.kafka.clients.producer.KafkaProducer;
+import org.apache.kafka.clients.producer.ProducerConfig;
+import org.apache.kafka.clients.producer.ProducerRecord;
+import org.apache.kafka.common.serialization.StringSerializer;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
@@ -53,6 +60,9 @@ public final class DemoDashboardServerMain {
 
     private final CopyOnWriteArrayList<SseClient> sseClients = new CopyOnWriteArrayList<>();
 
+    private KafkaProducer<String, String> controlProducer;
+    private DemoRunController runController;
+
     public DemoDashboardServerMain() {
         for (String cat : NewsCategories.ALL) {
             routedByCategory.put(cat, new ArrayList<>());
@@ -65,6 +75,7 @@ public final class DemoDashboardServerMain {
         String offsetReset = env("DASHBOARD_OFFSET_RESET", "earliest");
 
         DemoDashboardServerMain app = new DemoDashboardServerMain();
+        app.initRunControl(bootstrap);
         app.startHttpServer(port);
         app.startKeepAliveThread();
         app.consumeLoop(bootstrap, offsetReset);
@@ -81,6 +92,11 @@ public final class DemoDashboardServerMain {
         server.createContext("/styles.css", ex -> serveStatic(ex, "web/styles.css", "text/css; charset=utf-8"));
         server.createContext("/api/state", this::handleState);
         server.createContext("/api/clear", this::handleClear);
+        server.createContext("/api/run/start", ex -> handleRunCommand(ex, "start"));
+        server.createContext("/api/run/pause", ex -> handleRunCommand(ex, "pause"));
+        server.createContext("/api/run/resume", ex -> handleRunCommand(ex, "resume"));
+        server.createContext("/api/run/stop", ex -> handleRunCommand(ex, "stop"));
+        server.createContext("/api/run/reset", ex -> handleRunCommand(ex, "reset"));
         server.createContext("/events", this::handleSse);
 
         server.start();
@@ -146,6 +162,16 @@ public final class DemoDashboardServerMain {
             ex.close();
             return;
         }
+        clearState();
+        byte[] ok = "{\"ok\":true}".getBytes(StandardCharsets.UTF_8);
+        ex.getResponseHeaders().set("Content-Type", "application/json; charset=utf-8");
+        ex.sendResponseHeaders(200, ok.length);
+        ex.getResponseBody().write(ok);
+        ex.close();
+    }
+
+    /** Clears all in-memory view state and tells connected browsers to reset. */
+    private void clearState() {
         synchronized (stateLock) {
             articles.clear();
             groundTruth.clear();
@@ -160,10 +186,84 @@ public final class DemoDashboardServerMain {
             }
         }
         broadcast("cleared", Map.of("clearedAt", System.currentTimeMillis()));
-        byte[] ok = "{\"ok\":true}".getBytes(StandardCharsets.UTF_8);
-        ex.getResponseHeaders().set("Content-Type", "application/json; charset=utf-8");
-        ex.sendResponseHeaders(200, ok.length);
-        ex.getResponseBody().write(ok);
+    }
+
+    private void initRunControl(String bootstrap) {
+        Properties p = new Properties();
+        p.put(ProducerConfig.BOOTSTRAP_SERVERS_CONFIG, bootstrap);
+        p.put(ProducerConfig.KEY_SERIALIZER_CLASS_CONFIG, StringSerializer.class.getName());
+        p.put(ProducerConfig.VALUE_SERIALIZER_CLASS_CONFIG, StringSerializer.class.getName());
+        controlProducer = new KafkaProducer<>(p);
+        runController = new DemoRunController(
+            bootstrap,
+            System.getProperty("java.class.path"),
+            Path.of(System.getProperty("java.io.tmpdir"), "news-demo-run"),
+            this::publishRunStatus,
+            this::clearState,
+            () -> {
+                synchronized (stateLock) {
+                    return articles.size();
+                }
+            }
+        );
+    }
+
+    /** Publishes a run-status event to news-run-status; the consumer loop then broadcasts it to the GUI. */
+    private void publishRunStatus(RunStatusEvent ev) {
+        try {
+            String json = MAPPER.writeValueAsString(ev);
+            controlProducer.send(new ProducerRecord<>(NewsCategories.RUN_STATUS_TOPIC, ev.runId(), json))
+                .get(10, TimeUnit.SECONDS);
+        } catch (Exception e) {
+            throw new IllegalStateException("Failed to publish run status: " + e.getMessage(), e);
+        }
+    }
+
+    private void handleRunCommand(HttpExchange ex, String action) throws IOException {
+        if (!"POST".equalsIgnoreCase(ex.getRequestMethod())) {
+            ex.sendResponseHeaders(405, -1);
+            ex.close();
+            return;
+        }
+        try {
+            Map<String, Object> result;
+            switch (action) {
+                case "start" -> {
+                    JsonNode body = readJsonBody(ex);
+                    int minutes = body.path("minutes").asInt(4);
+                    int articlesPerMinute = body.path("articlesPerMinute").asInt(12);
+                    result = runController.start(minutes, articlesPerMinute);
+                }
+                case "pause" -> result = runController.pause();
+                case "resume" -> result = runController.resume();
+                case "stop" -> result = runController.stop();
+                case "reset" -> result = runController.reset(this::clearState);
+                default -> throw new IllegalArgumentException("Unknown run action: " + action);
+            }
+            sendJson(ex, 200, result);
+        } catch (IllegalStateException e) {
+            sendJson(ex, 409, Map.of("ok", false, "error", e.getMessage()));
+        } catch (Exception e) {
+            LOG.warn("Run command '{}' failed: {}", action, e.getMessage());
+            sendJson(ex, 500, Map.of("ok", false, "error", String.valueOf(e.getMessage())));
+        }
+    }
+
+    private static JsonNode readJsonBody(HttpExchange ex) throws IOException {
+        byte[] bytes = ex.getRequestBody().readAllBytes();
+        if (bytes.length == 0) {
+            return MAPPER.createObjectNode();
+        }
+        return MAPPER.readTree(bytes);
+    }
+
+    private static void sendJson(HttpExchange ex, int status, Object payload) throws IOException {
+        byte[] json = MAPPER.writeValueAsBytes(payload);
+        Headers h = ex.getResponseHeaders();
+        h.set("Content-Type", "application/json; charset=utf-8");
+        h.set("Cache-Control", "no-cache");
+        ex.sendResponseHeaders(status, json.length);
+        ex.getResponseBody().write(json);
         ex.close();
     }
 
