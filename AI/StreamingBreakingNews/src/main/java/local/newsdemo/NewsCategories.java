@@ -21,6 +21,7 @@ public final class NewsCategories {
     public static final String DETECTOR_TRACE_PGVECTOR_TOPIC = "news-detector-trace-pgvector";
     public static final String BREAKING_OPENSEARCH_TOPIC = "news-breaking-opensearch";
     public static final String DETECTOR_TRACE_OPENSEARCH_TOPIC = "news-detector-trace-opensearch";
+    public static final String BREAKING_SUMMARY_TOPIC = "news-breaking-summaries";
     public static final String RUN_STATUS_TOPIC = "news-run-status";
     public static final String CATEGORY_TOPIC_PREFIX = "news.";
 

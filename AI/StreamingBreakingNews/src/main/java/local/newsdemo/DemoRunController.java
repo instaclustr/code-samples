@@ -335,6 +335,7 @@ final class DemoRunController {
             NewsCategories.DETECTOR_TRACE_PGVECTOR_TOPIC,
             NewsCategories.BREAKING_OPENSEARCH_TOPIC,
             NewsCategories.DETECTOR_TRACE_OPENSEARCH_TOPIC,
+            NewsCategories.BREAKING_SUMMARY_TOPIC,
             NewsCategories.RUN_STATUS_TOPIC
         ));
         for (String cat : NewsCategories.ALL) {

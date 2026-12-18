@@ -60,6 +60,7 @@ public final class DemoDashboardServerMain {
     private final Map<String, BreakingNewsAlert> breakingQdrantAlerts = new LinkedHashMap<>();
     private final Map<String, BreakingNewsAlert> breakingPgvectorAlerts = new LinkedHashMap<>();
     private final Map<String, BreakingNewsAlert> breakingOpenSearchAlerts = new LinkedHashMap<>();
+    private final Map<String, BreakingBrief> briefs = new LinkedHashMap<>();
     private final Map<String, List<String>> routedByCategory = new LinkedHashMap<>();
     private final Map<String, Set<String>> categoriesByArticle = new LinkedHashMap<>();
     private RunStatusEvent runStatus = null;
@@ -67,6 +68,7 @@ public final class DemoDashboardServerMain {
     private final CopyOnWriteArrayList<SseClient> sseClients = new CopyOnWriteArrayList<>();
 
     private KafkaProducer<String, String> controlProducer;
+    private BreakingBriefWriter briefWriter;
     private DemoRunController runController;
 
     public DemoDashboardServerMain() {
@@ -160,6 +162,7 @@ public final class DemoDashboardServerMain {
             payload.put("breakingQdrantAlerts", new LinkedHashMap<>(breakingQdrantAlerts));
             payload.put("breakingPgvectorAlerts", new LinkedHashMap<>(breakingPgvectorAlerts));
             payload.put("breakingOpenSearchAlerts", new LinkedHashMap<>(breakingOpenSearchAlerts));
+            payload.put("briefs", new LinkedHashMap<>(briefs));
             payload.put("routedByCategory", deepCopyCategoryMap());
             payload.put("categoriesByArticle", deepCopyArticleCategories());
             payload.put("metrics", computeMetricsLocked(breakingAlerts));
@@ -220,12 +223,34 @@ public final class DemoDashboardServerMain {
         broadcast("cleared", Map.of("clearedAt", System.currentTimeMillis()));
     }
 
+    /** Reset: clears the view, the AI briefs, and any briefs still being written. Called after the topics are purged. */
+    private void resetAll() {
+        clearState();
+        synchronized (stateLock) {
+            briefs.clear();
+        }
+        if (briefWriter != null) {
+            briefWriter.reset();
+        }
+        broadcast("briefsCleared", Map.of("clearedAt", System.currentTimeMillis()));
+    }
+
     private void initRunControl(String bootstrap) {
         Properties p = new Properties();
         p.put(ProducerConfig.BOOTSTRAP_SERVERS_CONFIG, bootstrap);
         p.put(ProducerConfig.KEY_SERIALIZER_CLASS_CONFIG, StringSerializer.class.getName());
         p.put(ProducerConfig.VALUE_SERIALIZER_CLASS_CONFIG, StringSerializer.class.getName());
         controlProducer = new KafkaProducer<>(p);
+        briefWriter = new BreakingBriefWriter(
+            controlProducer,
+            OllamaClient.fromEnv(),
+            id -> {
+                synchronized (stateLock) {
+                    return articles.get(id);
+                }
+            },
+            Long.parseLong(env("BREAKING_BRIEF_DEBOUNCE_MS", "4000"))
+        );
         runController = new DemoRunController(
             bootstrap,
             System.getProperty("java.class.path"),
@@ -291,7 +316,7 @@ public final class DemoDashboardServerMain {
                 case "pause" -> result = runController.pause();
                 case "resume" -> result = runController.resume();
                 case "stop" -> result = runController.stop();
-                case "reset" -> result = runController.reset(this::clearState);
+                case "reset" -> result = runController.reset(this::resetAll);
                 default -> throw new IllegalArgumentException("Unknown run action: " + action);
             }
             sendJson(ex, 200, result);
@@ -382,6 +407,7 @@ public final class DemoDashboardServerMain {
         topics.add(NewsCategories.DETECTOR_TRACE_PGVECTOR_TOPIC);
         topics.add(NewsCategories.BREAKING_OPENSEARCH_TOPIC);
         topics.add(NewsCategories.DETECTOR_TRACE_OPENSEARCH_TOPIC);
+        topics.add(NewsCategories.BREAKING_SUMMARY_TOPIC);
         topics.add(NewsCategories.RUN_STATUS_TOPIC);
         for (String cat : NewsCategories.ALL) {
             topics.add(NewsCategories.topicFor(cat));
@@ -452,7 +478,17 @@ public final class DemoDashboardServerMain {
                                 breakingAlerts.putIfAbsent(alert.articleId(), alert);
                             }
                             broadcast("breaking", alert);
+                            briefWriter.onAlert(alert);
                             metricsDirty = true;
+                        } else if (NewsCategories.BREAKING_SUMMARY_TOPIC.equals(topic)) {
+                            BreakingBrief brief = MAPPER.readValue(rec.value(), BreakingBrief.class);
+                            synchronized (stateLock) {
+                                BreakingBrief existing = briefs.get(brief.briefId());
+                                if (existing == null || brief.version() >= existing.version()) {
+                                    briefs.put(brief.briefId(), brief);
+                                }
+                            }
+                            broadcast("brief", brief);
                         } else if (NewsCategories.BREAKING_LLM_TOPIC.equals(topic)) {
                             BreakingNewsAlert alert = MAPPER.readValue(rec.value(), BreakingNewsAlert.class);
                             synchronized (stateLock) {

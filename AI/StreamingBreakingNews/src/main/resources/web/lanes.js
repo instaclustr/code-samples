@@ -11,6 +11,7 @@ const state = {
   decisionsPgvector: new Map(),
   decisionsOpenSearch: new Map(),
   breakingAlerts: new Map(),
+  briefs: new Map(),           // AI breaking briefs (news-breaking-summaries)
   breakingLlmAlerts: new Map(),
   breakingQdrantAlerts: new Map(),
   breakingPgvectorAlerts: new Map(),
@@ -58,6 +59,8 @@ const els = {
   laneGenerated: document.getElementById("lane-generated"),
   laneClassified: document.getElementById("lane-classified"),
   laneBreaking: document.getElementById("lane-breaking"),
+  briefPanel: document.getElementById("brief-panel"),
+  briefList: document.getElementById("brief-list"),
   inspector: document.getElementById("inspector"),
 };
 
@@ -465,6 +468,31 @@ if (els.backendPill) {
   els.backendPill.addEventListener("click", refreshBackendHealth);
 }
 
+// AI Breaking Briefs: one card per detected cluster, newest first. A higher version replaces an older brief.
+function ingestBrief(brief) {
+  const existing = state.briefs.get(brief.briefId);
+  if (!existing || brief.version >= existing.version) state.briefs.set(brief.briefId, brief);
+}
+
+function renderBriefs() {
+  const all = [...state.briefs.values()]
+    .sort((a, b) => b.generatedAtEpochMs - a.generatedAtEpochMs);
+  els.briefPanel.classList.toggle("hidden", all.length === 0);
+  els.briefList.innerHTML = all.map((b) => {
+    const headlines = b.sourceHeadlines || [];
+    const n = headlines.length;
+    const when = new Date(b.generatedAtEpochMs).toLocaleTimeString();
+    return `<article class="brief-card">
+      <div class="brief-meta">Synthesised from ${n} report${n === 1 ? "" : "s"} · ${esc(when)}</div>
+      <h3 class="brief-headline">${esc(b.headline)}</h3>
+      <p class="brief-summary">${esc(b.summary)}</p>
+      <details class="brief-sources"><summary>Source headlines</summary>
+        <ul>${headlines.map((h) => `<li>${esc(h)}</li>`).join("")}</ul>
+      </details>
+    </article>`;
+  }).join("");
+}
+
 async function loadInitialState() {
   const res = await fetch("/api/state");
   const data = await res.json();
@@ -494,6 +522,10 @@ async function loadInitialState() {
 
   state.breakingAlerts.clear();
   Object.values(data.breakingAlerts || {}).forEach((a) => state.breakingAlerts.set(a.articleId, a));
+
+  state.briefs.clear();
+  Object.values(data.briefs || {}).forEach(ingestBrief);
+  renderBriefs();
 
   state.breakingLlmAlerts.clear();
   Object.values(data.breakingLlmAlerts || {}).forEach((a) => state.breakingLlmAlerts.set(a.articleId, a));
@@ -653,6 +685,16 @@ function connectSse() {
   es.addEventListener("runStatus", (e) => {
     state.runStatus = JSON.parse(e.data);
     renderRunStatus();
+  });
+
+  es.addEventListener("brief", (e) => {
+    ingestBrief(JSON.parse(e.data));
+    renderBriefs();
+  });
+
+  es.addEventListener("briefsCleared", () => {
+    state.briefs.clear();
+    renderBriefs();
   });
 
   es.addEventListener("cleared", () => {
