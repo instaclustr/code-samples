@@ -9,6 +9,7 @@ It demonstrates:
 4. **"No cheating" accuracy evaluation** using a physically separate `news-ground-truth` topic that the detector never reads.
 5. **Live A/B comparison** of **Vector-Only** vs. **Vector + Stage-2 LLM Verification (`BREAKING_LLM_VERIFY=true`)** on the exact same Kafka stream.
 6. **Real-time Web GUI** (`http://localhost:8080`) using Server-Sent Events (SSE) to visualize incoming articles, per-article decision steps, similarity meters, 20 category topics, breaking alerts, live Precision/Recall/F1, and run progress.
+7. **AI breaking briefs:** once a cluster is detected, the local LLM writes a headline and short summary from its reports. The brief is published to `news-breaking-summaries` and shown in both GUI views (see [AI Breaking Briefs](#ai-breaking-briefs)).
 
 ---
 
@@ -30,22 +31,30 @@ It demonstrates:
 ┌─────────────────────┐  ┌─────────────────────┐ │       │
 │ Kafka Streams (A)   │  │ Kafka Streams (B)   │ │       │
 │ Vector-Only         │  │ Vector + LLM Verify │ │       │
-│ (default)           │  │ (optional A/B)      │ │       │
+│ (RocksDB / Qdrant / │  │ (single-backend A/B │ │       │
+│  pgvector /         │  │  or All 4 backends  │ │       │
+│  OpenSearch)        │  │  side-by-side)      │ │       │
 └─┬─────────┬─────────┘  └────┬───────────┬────┘ │       │
   │         │                 │           │      │       │
   │ 20x     │                 │           │      │       │
   │ dynamic │                 │           │      │       │
   ▼         ▼                 ▼           ▼      │       │
-[news.*] [news-breaking] [news-breaking-llm]     │       │
-         [news-detector- [news-detector-         │       │
-          trace]          trace-llm]             │       │
+[news.*] [news-breaking] [news-breaking-llm /    │       │
+         [news-detector-  -qdrant / -pgvector /  │       │
+          trace]          -opensearch + traces]  │       │
   │         │                 │                  │       │
-  └─────────┴─────────────────┴──────────────────┴───────┘
-                              │
-                ┌─────────────┴─────────────┐
-                ▼                           ▼
-     AccuracyEvaluatorMain       DemoDashboardServerMain
-     (CLI Precision/Recall/F1)   (Web GUI @ localhost:8080)
+  └─────────┴────────┬────────┴──────────────────┴───────┘
+                     │
+       ┌─────────────┴─────────────┐
+       ▼                           ▼
+AccuracyEvaluatorMain    DemoDashboardServerMain (Web GUI @ localhost:8080)
+(CLI Precision/Recall/F1)  │  ▲
+                           │  │ SSE: AI Breaking Briefs
+                           ▼  │
+                   BreakingBriefWriter (Ollama llama3, async)
+                           │  ▲
+                           ▼  │
+                  [news-breaking-summaries]
 ```
 
 ### Key Design Choices
@@ -83,6 +92,7 @@ It demonstrates:
 | `news-detector-trace-pgvector` | `NewsStreamsApplication` (pgvector, side-by-side) | `DemoDashboardServerMain` | Decision traces from pgvector in `All 4` side-by-side mode |
 | `news-breaking-opensearch` | `NewsStreamsApplication` (OpenSearch, side-by-side) | `DemoDashboardServerMain` | Breaking alerts from OpenSearch in `All 4` side-by-side mode |
 | `news-detector-trace-opensearch` | `NewsStreamsApplication` (OpenSearch, side-by-side) | `DemoDashboardServerMain` | Decision traces from OpenSearch in `All 4` side-by-side mode |
+| `news-breaking-summaries` | `DemoDashboardServerMain` (`BreakingBriefWriter`) | `DemoDashboardServerMain` | AI breaking briefs (headline, summary, source headlines). Re-published with a higher `version` as a cluster grows. Deleted by Reset. |
 | `news-ground-truth` | `NewsGeneratorProducerMain` | `AccuracyEvaluatorMain`, `DemoDashboardServerMain` | `GroundTruthLabel` records (`breaking`, `storyId`, `storySummary`) — never read by detectors |
 | `news-run-status` | `NewsGeneratorProducerMain` | `DemoDashboardServerMain` | `RunStatusEvent` (`RUNNING` / `FINISHED`, expected & published counts) |
 
@@ -261,6 +271,27 @@ With LLM verification off, `OllamaClient.verifyCluster` returns "confirmed" with
 
 ---
 
+## AI Breaking Briefs
+
+Once a cluster is detected, the local LLM writes a short brief for it: a headline and a 2–3 sentence summary written from the reports only. The brief is published to `news-breaking-summaries` and shown in the GUI. It runs separately from detection, so it doesn't slow the detector and doesn't change precision, recall or F1.
+
+How it works:
+
+- **Input:** `BreakingBriefWriter`, running in the dashboard, watches the primary `news-breaking` alerts. Alerts that share article IDs form one cluster, so a retroactive alert joins the cluster it belongs to.
+- **Timing:** a cluster waits `BREAKING_BRIEF_DEBOUNCE_MS` (4 seconds by default) after its latest alert, so the brief covers every report that joined. If more reports arrive later, the brief is regenerated with a higher `version`, and the GUI keeps the newest version.
+- **Model:** the generator's model (`OLLAMA_MODEL`, `llama3:latest` by default), prompted to use only facts stated in the reports. Each brief uses up to 6 reports, and each report is truncated to 500 characters.
+- **Restart safety:** alerts detected before the dashboard started are ignored, so restarting the dashboard does not regenerate old briefs. Existing briefs reload from `news-breaking-summaries`, like the other topics.
+- **Clear View keeps the briefs:** the GUI keeps every brief from the current dashboard session, across runs and Clear View. **Reset** deletes them from `news-breaking-summaries` and clears them from the GUI, like the rest of the demo data.
+- **Versions:** each cluster is re-published as it grows, so the topic holds every version. The GUI shows only the newest version of each cluster.
+- **Scope:** briefs cover only the primary `news-breaking` topic: the RocksDB detector in All 4 mode, or the selected backend's primary detector in single-backend mode. The LLM-verified (`news-breaking-llm`) and side-by-side topics don't get briefs.
+
+In the 4-Column View, the briefs sit above the breaking-alert list in column 4, newest first, in a panel that scrolls. In the Pipeline Lane View, a strip sits between the KPI bar and the lanes and scrolls sideways. Both views show every brief since the last Reset.
+
+Example from a 4-minute run with the RocksDB backend (8 alerts across 2 clusters, F1 100%):
+
+> **Volcanic Eruption in Iceland Grounds Flights Across Northern Europe**
+> *Synthesised from 4 reports.* A sudden and powerful volcanic eruption in Iceland sent a massive ash plume into the atmosphere, prompting authorities to ground all commercial flights across northern Europe until further notice.
+
 ## Vector Store Backends
 
 ### Pluggable Multi-Backend Design
@@ -400,12 +431,13 @@ Both views have run buttons in the top bar, so a demo can be started from the br
 | **▶ Start** | Runs backend health preflight checks, starts the required Kafka Streams detectors if they are not already running (2 detectors in single-backend mode: vector-only + vector + LLM; or 4 vector-only detectors in All 4 mode, with no LLM verifier), waits until they are `RUNNING`, then launches the generator for a 4-minute run at 12 articles/min. Start is disabled while a run is active. |
 | **❚❚ Pause / ▶ Resume** | Suspends the generator process with `SIGSTOP` and resumes it with `SIGCONT`. No new articles are published while paused; the detectors keep processing what is already in the topics. |
 | **■ Stop** | Terminates the generator immediately and publishes `STOPPED` to `news-run-status`. The run-status pill turns red. |
-| **↺ Reset** | Returns to a clean slate. After a confirmation prompt, it stops the generator and both detectors, deletes every record from all demo topics (including `news-ground-truth` and `news-run-status`), and clears the view. The next Start begins from empty topics with fresh detector state. |
+| **↺ Reset** | Returns to a clean slate. After a confirmation prompt, it stops the generator and both detectors, deletes every record from all demo topics (including `news-ground-truth`, `news-run-status` and `news-breaking-summaries`), and clears the view and the AI briefs. The next Start begins from empty topics with fresh detector state. |
 
 Notes:
 
 - The detectors stay warm between runs. The first Start takes roughly 10–20 seconds while the Streams apps reach `RUNNING`; later Starts are immediate.
 - Start clears the dashboard view before the new run begins, but it does not touch the Kafka topics. Records from earlier runs stay in the topics, so the topics accumulate across runs. Use **Clear View** to empty the screen only, or **Reset** to wipe the screen and the Kafka topics. Reset is destructive and cannot be undone.
+- AI breaking briefs stay on screen across Start, Stop and Clear View. Only **Reset** removes them, from both the screen and the `news-breaking-summaries` topic.
 - After **Stop**, the stopped run's cards stay on screen until the next Start or Clear View. Start is available again. Pause, Resume and Stop are disabled until a new run starts.
 - Run controls are served by the dashboard server (`POST /api/run/start`, `/api/run/pause`, `/api/run/resume`, `/api/run/stop`, `/api/run/reset`). Generator logs go to `$TMPDIR/news-demo-run/generator-<runId>.log`, and detector logs to `streams-vector-<ts>.log` and `streams-llm-<ts>.log` in the same folder.
 - The dashboard server must be running (`DemoDashboardServerMain`) and the Kafka broker and Ollama must be up, as in the normal demo setup.
@@ -422,7 +454,7 @@ Click any story to open the **inspector** at the bottom of the page. It shows th
 
 Use the **Detector view** dropdown to switch the lanes between detectors. Its options follow the Backend (see above): vector-only and vector + LLM in single-backend mode, or RocksDB, Qdrant, pgvector and OpenSearch in All 4 mode. Use the **Show Ground Truth** toggle to hide or reveal the answer key.
 
-The Pipeline Lane View is designed for projection. It has no scrolling panels by default and uses animation only for live events. Initial page loads show existing stories in their current lane without replaying the animations.
+Above the lanes, an **AI Breaking Briefs** strip shows one card per detected cluster (headline, summary, and collapsible source headlines). The strip sits between the KPI bar and the lanes, and only scrolls sideways when the cards don't fit the window width. Apart from that strip, the Pipeline Lane View is designed for projection. The lanes have no scrolling panels and use animation only for live events. Initial page loads show existing stories in their current lane without replaying the animations.
 
 ### 4-Column View (`/`)
 
@@ -432,13 +464,13 @@ The Pipeline Lane View is designed for projection. It has no scrolling panels by
   - **Run Status Pill:** transitions from `IDLE` → `LIVE · X / 48 articles` (green) → `FINISHED · 48 / 48 articles` (blue) via `news-run-status`.
   - **Detector View Dropdown:** switches Columns 2 & 4 between the detectors for the selected Backend. In single-backend mode that is **Vector-only (`news-breaking`)** or **Vector + LLM verify (`news-breaking-llm`)**, which also displays each purple **LLM verdict** box. In All 4 mode it is **RocksDB**, **Qdrant**, **pgvector** or **OpenSearch** (`news-breaking-<backend>`).
   - **Show Ground Truth (No Cheating) Toggle:** hides/reveals ground-truth badges (`TRUTH: BREAKING`, `TRUE POSITIVE`, `FALSE POSITIVE`) and the per-story scorecard.
-  - **Clear View:** clears the in-memory dashboard state between runs.
+  - **Clear View:** clears the in-memory dashboard state between runs. AI breaking briefs stay on screen; only **Reset** removes them.
 - **KPI Strip:** live **Articles**, **Precision**, **Recall**, **F1**, **Confusion Matrix (TP/FP/FN/TN)**, **Breaking Stories**, and the **A/B: Vector vs. LLM** F1 comparison card.
 - **4-Column Live View:**
   1. **Generated News Stream (`news-unsorted`)** — click any article to highlight it across all columns.
   2. **Detector Decision Steps (`news-detector-trace`)** — cosine similarity meter vs. threshold line, matched neighbors, cluster progress (`1/3` → `3/3`), retroactive promotion badges, and step-by-step trace.
   3. **Content-Based Routing (20 `news.<category>` topics)** — live topic tiles that flash green on arrival; click any tile to inspect routed articles.
-  4. **Detected Breaking News (`news-breaking`)** — per-story detection latency scorecard + direct & retroactive alerts.
+  4. **Detected Breaking News (`news-breaking`)** — an **AI Breaking Briefs** panel at the top (headline, summary, and a collapsible list of source headlines for each cluster, newest first; hidden until the first brief arrives), then the per-story detection latency scorecard + direct & retroactive alerts.
 
 ---
 
@@ -480,6 +512,7 @@ The Pipeline Lane View is designed for projection. It has no scrolling panels by
 | `NEWS_MOCK_MODE` | `false` | Generator | Deterministic mock articles (no Ollama calls) |
 | `DASHBOARD_PORT` | `8080` | Dashboard | HTTP port for the Web GUI |
 | `DASHBOARD_OFFSET_RESET` | `earliest` | Dashboard | `earliest` replays current topics on startup |
+| `BREAKING_BRIEF_DEBOUNCE_MS` | `4000` | Dashboard | Wait after the latest alert in a cluster before its AI brief is written |
 
 ---
 
@@ -526,19 +559,19 @@ All three backends agreed on the exact same 4 breaking article IDs. At demo wind
 
 | Area | Files | Lines |
 |---|---:|---:|
-| Java main code | 27 | 3,561 |
+| Java main code | 29 | 3,797 |
 | Java unit test | 1 | 151 |
-| Web GUI (JS, CSS, HTML) | 5 | 2,740 |
-| Bash topic script | 1 | 51 |
-| **Total source** | | **6,503** |
+| Web GUI (JS, CSS, HTML) | 5 | 2,904 |
+| Bash topic script | 1 | 54 |
+| **Total source** | | **6,906** |
 | `pom.xml` | 1 | 84 |
 
-Line counts include comments and blank lines. The largest Java files are `DemoDashboardServerMain.java` (671), `DemoRunController.java` (374) and `NewsGeneratorProducerMain.java` (295). `OpenSearchVectorWindowStore.java` (258), `QdrantVectorWindowStore.java` (237), `PgVectorWindowStore.java` (219) and `BreakingNewsProcessor.java` (219) hold the vector-search backends and processor logic.
+Line counts include comments and blank lines. The largest Java files are `DemoDashboardServerMain.java` (713), `DemoRunController.java` (384) and `NewsGeneratorProducerMain.java` (295). `BreakingBriefWriter.java` (179) holds the AI brief logic. `OpenSearchVectorWindowStore.java` (258), `QdrantVectorWindowStore.java` (237), `PgVectorWindowStore.java` (219) and `BreakingNewsProcessor.java` (225) hold the vector-search backends and processor logic.
 
 **How complex is the Kafka Streams DSL part?**
 
 - **DSL (`NewsRoutingTopology.java`, 147 lines including comments and setup):** about a dozen DSL calls: a `stream()` source, a `flatMap` that validates and dedupes categories, a dynamic-topic `to()` using a `TopicNameExtractor`, a `process()` hookup, and two filter-then-`to()` chains for breaking alerts and decision traces. The only custom serde is the 49-line `JsonSerde`.
-- **Processor API (`BreakingNewsProcessor.java`, 219 lines):** this is where the complexity lives. It asks a pluggable `VectorWindowStore` for similar articles (a RocksDB scan of the whole window by default, or Qdrant with `VECTOR_BACKEND=qdrant`), forwards records manually (including retroactive alerts for earlier cluster members), schedules window eviction with a wall-clock punctuator, and builds a per-article decision trace. Keeping storage behind an interface means the topology's Processor API code didn't need to change when Qdrant was added.
+- **Processor API (`BreakingNewsProcessor.java`, 225 lines):** this is where the complexity lives. It asks a pluggable `VectorWindowStore` for similar articles (a RocksDB scan of the whole window by default, or Qdrant with `VECTOR_BACKEND=qdrant`), forwards records manually (including retroactive alerts for earlier cluster members), schedules window eviction with a wall-clock punctuator, and builds a per-article decision trace. Keeping storage behind an interface means the topology's Processor API code didn't need to change when Qdrant was added.
 
 Kafka Streams' built-in windowed aggregations can't express "find vectors similar to this one within the window," so the custom processor is needed. The DSL handles routing and wiring; the processor is where the logic and most of the debugging effort sit.
 
@@ -721,4 +754,5 @@ Building this demo showed that the difficult part of a streaming AI system is no
 - **Fixed scenario order:** `NewsGeneratorProducerMain` cycles through 5 built-in breaking scenarios in order (randomizing slot positions and LLM wording each run).
 - **Prompt & threshold tuning:** Raising `BREAKING_SIMILARITY_THRESHOLD` (e.g. `0.88–0.90`) or tightening the Stage-2 LLM prompt to require shared named entities/locations/incidents—and adding deliberate "hard negative" background stories—are natural next experiments.
 - **Embedding cost in side-by-side mode:** each detector embeds every article independently, so `All 4` quadruples the Ollama embedding calls. A shared embedding step would fix this.
+- **AI briefs can add wording that isn't in the reports:** the prompt forbids it, but the model can still slip in a detail. Expand "Source headlines" on a brief before relying on it, and see the Sources list for what it was based on.
 - **No persistence across restarts in the Web GUI:** `DemoDashboardServerMain` holds its view state in memory and rebuilds from Kafka on restart (`DASHBOARD_OFFSET_RESET=earliest`).
