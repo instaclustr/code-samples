@@ -1,0 +1,10 @@
+/Users/pbrebner/Applications/Experiments/a2a-kafka-v2/a2a-kafka-binding/src/main/java/org/example/a2akafka/client/KafkaTransport.java
+/Users/pbrebner/Applications/Experiments/a2a-kafka-v2/a2a-kafka-binding/src/main/java/org/example/a2akafka/client/KafkaTransportConfig.java
+/Users/pbrebner/Applications/Experiments/a2a-kafka-v2/a2a-kafka-binding/src/main/java/org/example/a2akafka/client/KafkaTransportConfigBuilder.java
+/Users/pbrebner/Applications/Experiments/a2a-kafka-v2/a2a-kafka-binding/src/main/java/org/example/a2akafka/client/KafkaTransportProvider.java
+/Users/pbrebner/Applications/Experiments/a2a-kafka-v2/a2a-kafka-binding/src/main/java/org/example/a2akafka/protocol/KafkaBindingConstants.java
+/Users/pbrebner/Applications/Experiments/a2a-kafka-v2/a2a-kafka-binding/src/main/java/org/example/a2akafka/protocol/KafkaCodec.java
+/Users/pbrebner/Applications/Experiments/a2a-kafka-v2/a2a-kafka-binding/src/main/java/org/example/a2akafka/protocol/KafkaEndpoint.java
+/Users/pbrebner/Applications/Experiments/a2a-kafka-v2/a2a-kafka-binding/src/main/java/org/example/a2akafka/protocol/KafkaHeaders.java
+/Users/pbrebner/Applications/Experiments/a2a-kafka-v2/a2a-kafka-binding/src/main/java/org/example/a2akafka/protocol/KafkaTopicAdmin.java
+/Users/pbrebner/Applications/Experiments/a2a-kafka-v2/a2a-kafka-binding/src/main/java/org/example/a2akafka/server/KafkaAgentServer.java

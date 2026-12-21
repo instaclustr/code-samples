@@ -1,0 +1,13 @@
+org/example/a2akafka/client/KafkaTransport$StreamSubscription.class
+org/example/a2akafka/protocol/KafkaEndpoint.class
+org/example/a2akafka/protocol/KafkaHeaders.class
+org/example/a2akafka/client/KafkaTransportConfig.class
+org/example/a2akafka/client/KafkaTransportConfigBuilder.class
+org/example/a2akafka/server/KafkaAgentServer$1.class
+org/example/a2akafka/server/KafkaAgentServer.class
+org/example/a2akafka/client/KafkaTransport$ReplyFrame.class
+org/example/a2akafka/protocol/KafkaTopicAdmin.class
+org/example/a2akafka/protocol/KafkaBindingConstants.class
+org/example/a2akafka/client/KafkaTransportProvider.class
+org/example/a2akafka/protocol/KafkaCodec.class
+org/example/a2akafka/client/KafkaTransport.class

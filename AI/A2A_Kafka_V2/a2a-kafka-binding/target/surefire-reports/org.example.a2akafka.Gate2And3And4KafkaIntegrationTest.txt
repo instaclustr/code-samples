@@ -1,0 +1,4 @@
+-------------------------------------------------------------------------------
+Test set: org.example.a2akafka.Gate2And3And4KafkaIntegrationTest
+-------------------------------------------------------------------------------
+Tests run: 3, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 6.161 s -- in org.example.a2akafka.Gate2And3And4KafkaIntegrationTest
