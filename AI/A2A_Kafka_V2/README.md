@@ -22,19 +22,20 @@ An experimental custom A2A protocol binding that carries A2A v1.0 operations ove
 4. [Running the tests](#running-the-tests)
 5. [Design](#design)
 6. [How A2A patterns map to Kafka](#how-a2a-patterns-map-to-kafka)
-7. [AgentCards](#agentcards)
-8. [Testing: what is covered and what is not](#testing-what-is-covered-and-what-is-not)
-9. [Comparison with the original POC](#comparison-with-the-original-poc)
-10. [Performance, scalability and durability vs default A2A](#performance-scalability-and-durability-vs-default-a2a)
-11. [Best of both: HTTP JSON-RPC and Kafka on one agent](#best-of-both-http-json-rpc-and-kafka-on-one-agent)
-12. [Known limitations and deviations](#known-limitations-and-deviations)
-13. [Roadmap](#roadmap)
+7. [Kafka usage by pattern](#kafka-usage-by-pattern)
+8. [AgentCards](#agentcards)
+9. [Testing: what is covered and what is not](#testing-what-is-covered-and-what-is-not)
+10. [Comparison with the original POC](#comparison-with-the-original-poc)
+11. [Performance, scalability and durability vs default A2A](#performance-scalability-and-durability-vs-default-a2a)
+12. [Best of both: HTTP JSON-RPC and Kafka on one agent](#best-of-both-http-json-rpc-and-kafka-on-one-agent)
+13. [Known limitations and deviations](#known-limitations-and-deviations)
+14. [Roadmap](#roadmap)
 
 ---
 
 ## Why this exists
 
-The original POC ([`instaclustr/code-samples/AI/A2A/a2a-kafka`](https://github.com/instaclustr/code-samples/tree/main/AI/A2A/a2a-kafka)) used hand-rolled, pre-1.0 message shapes (`message/send`) and no A2A SDK. A2A 1.0 now has the extension points (custom `AgentInterface.protocolBinding`, pluggable client transports) to make a Kafka binding possible with a compliant client. This project tests that claim against the current SDK rather than the old envelopes.
+The original POC ([`instaclustr/code-samples/AI/A2A/a2a-kafka`](https://github.com/instaclustr/code-samples/tree/main/AI/A2A/a2a-kafka)) used hand-rolled, pre-1.0 message shapes (`message/send`) and no A2A SDK. Milen Kovachev's point was that A2A 1.0 now has the extension points (custom `AgentInterface.protocolBinding`, pluggable client transports) to make a Kafka binding possible with a compliant client. This project tests that claim against the current SDK rather than the old envelopes.
 
 ---
 
@@ -73,6 +74,20 @@ a2a-kafka-v2/
         ├── Gate2And3And4KafkaIntegrationTest.java
         └── TestCountdownAgentExecutor.java   ← test AgentExecutor and handler wiring
 ```
+
+### Code size
+
+Physical line counts from `wc -l` at the end of the first build (excludes `target/` and `.git/`). Blank lines and comments are included, so these are not logic counts.
+
+| Language / type | Files | Lines | Contents |
+|---|---|---|---|
+| Java, main | 9 | 1,449 | Client transport, server adapter, protocol helpers |
+| Java, test | 4 | 753 | Three test classes and a test `AgentExecutor` |
+| Markdown | 5 | 1,101 | README, binding spec, decisions, critique, TODO |
+| XML | 1 | 90 | `pom.xml` |
+| ServiceLoader registration | 1 | 1 | `META-INF/services` provider entry |
+
+Java totals 2,202 lines. Across all files, excluding build output, the total is 3,394 lines. The largest Java files are `KafkaTransport.java` (538), `Gate2And3And4KafkaIntegrationTest.java` (483), and `KafkaAgentServer.java` (416).
 
 ---
 
@@ -155,6 +170,126 @@ Every task event the server emits is also written to `P.updates`, keyed by `task
 A stream ends with an `end` record carrying the request's correlation ID. An `error` record is followed by `end`. A stream also ends when the task reaches a terminal state. The client treats `end` as completion.
 
 ---
+
+## Kafka usage by pattern
+
+Here is how the prototype uses Kafka for each pattern. Notifications are the exception: we did not build them.
+
+### Overview
+
+```mermaid
+flowchart LR
+  C["A2A Client via KafkaTransport"]
+  S["KafkaAgentServer"]
+  AC[("P.agent-cards (compacted)")]
+  RQ[("P.requests")]
+  RP[("P.replies.clientId")]
+  UP[("P.updates (audit log)")]
+  W["Webhook receivers"]
+  S -->|"publish AgentCard"| AC
+  C -->|"request"| RQ
+  RQ -->|"consume"| S
+  S -->|"response, event, end, error"| RP
+  RP -->|"consume"| C
+  S -->|"audit copy"| UP
+  UP -.->|"not built"| W
+```
+
+### 1. AgentCard
+
+```mermaid
+sequenceDiagram
+  participant S as KafkaAgentServer
+  participant AC as P.agent-cards
+  participant C as Client
+  S->>AC: produce AgentCard (key = agent name)
+  Note over C: Card supplied in code, as in the tests
+  C--xAC: consume card (not built)
+```
+
+- **Publish:** when `KafkaAgentServer.start()` runs, it writes the AgentCard as JSON to `<prefix>.agent-cards`. The key is the agent name, and the topic is compacted, so the latest card per agent is kept.
+- **Consume:** nothing reads this topic. The client is given the card in code, as the tests do. A Kafka-side card resolver is not built.
+- **Advertising:** the card's `supportedInterfaces` lists the binding URI `urn:example:a2a-binding:kafka:v2-experimental` with the endpoint `kafka://<bootstrap>/<prefix>`.
+
+### 2. Request/response (`SendMessage`, `GetTask`, `ListTasks`, `CancelTask`, `GetExtendedAgentCard`)
+
+```mermaid
+sequenceDiagram
+  participant C as Client KafkaTransport
+  participant RQ as P.requests
+  participant S as KafkaAgentServer
+  participant RH as RequestHandler
+  participant RP as P.replies.clientId
+  C->>RQ: request (key = taskId or correlationId)
+  Note over C,RQ: headers: correlation-id, method, reply-topic
+  RQ->>S: consume
+  S->>RH: onMessageSend, onGetTask, and so on
+  alt SendMessage succeeds
+    RH-->>S: Task or Message
+    S->>RP: response (key = correlation-id)
+    S->>RP: end
+  else GetTask, ListTasks, CancelTask, GetExtendedAgentCard succeed
+    RH-->>S: result
+    S->>RP: response only, no end
+  else any failure
+    RH-->>S: A2AError
+    S->>RP: error (A2A code), no end
+  end
+  RP->>C: background consumer completes CompletableFuture
+```
+
+- **Request:** the client produces to `<prefix>.requests`. The key is the `taskId` when there is one, otherwise the correlation ID. Headers carry the correlation ID, the method name, and the client's reply topic.
+- **Reply:** each client has its own reply topic, `<prefix>.replies.<clientId>`. The server writes one `response` record there, keyed by correlation ID. Only `SendMessage` also writes an `end` record. A failed unary call writes an `error` record and no `end`.
+- **Matching:** a background consumer on the reply topic completes a `CompletableFuture` for each correlation ID. Errors come back as `error` records carrying A2A error codes.
+
+### 3. Streaming (`SendStreamingMessage`, `SubscribeToTask`)
+
+```mermaid
+sequenceDiagram
+  participant C as Client
+  participant RQ as P.requests
+  participant S as KafkaAgentServer
+  participant RP as P.replies.clientId
+  participant UP as P.updates
+  C->>RQ: SendStreamingMessage or SubscribeToTask
+  RQ->>S: consume
+  loop each event from the handler publisher
+    S->>RP: event (a2a-kafka-event-type header)
+    S->>UP: audit copy (key = taskId)
+    RP->>C: deliver to stream callback
+  end
+  alt publisher completes
+    S->>RP: end
+  else publisher fails
+    S->>RP: error
+    S->>RP: end
+  end
+  Note over C: No record for 60 s, client fails the stream
+```
+
+- **Events:** the server subscribes to the handler's publisher and writes each event (`Task`, status update, or artifact update) to the client's reply topic as an `event` record, with an `a2a-kafka-event-type` header.
+- **Termination:** the stream ends with an `end` record. An `error` record is followed by `end`.
+- **Timeout:** the client gives up if it hears nothing for 60 seconds.
+- **Audit copy:** every event is also written to `<prefix>.updates`, keyed by task ID. This is a log for auditing and replay. Clients do not read from it for replies.
+
+### 4. Notification (push notifications)
+
+```mermaid
+sequenceDiagram
+  participant C as Client
+  participant S as KafkaAgentServer
+  participant UP as P.updates
+  participant W as Webhook receiver
+  C->>S: CreateTaskPushNotificationConfig
+  S-->>C: UnsupportedOperationError (X1)
+  S->>UP: audit copy of task event
+  UP--xW: not built, nothing delivered to webhooks
+```
+
+- **Not built.** The four push-config operations (create, get, list, delete) return `UnsupportedOperationError`. The server runs with push notifications disabled and a no-op sender. This is deviation X1 in the spec.
+- **The nearest thing is `<prefix>.updates`**, but it is not a notification mechanism. It is a log that other services can read. Nothing is delivered to a client's webhook or topic on a task update.
+
+If push is needed, a reasonable design would be a server-side consumer of `<prefix>.updates` that calls each registered webhook. That is a v3 item, and nothing has been built or tested for it.
 
 ## AgentCards
 
