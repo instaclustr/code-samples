@@ -34,7 +34,7 @@ An experimental custom A2A protocol binding that carries A2A v1.0 operations ove
 
 ## Why this exists
 
-The original POC ([`instaclustr/code-samples/AI/A2A/a2a-kafka`](https://github.com/instaclustr/code-samples/tree/main/AI/A2A/a2a-kafka)) used hand-rolled, pre-1.0 message shapes (`message/send`) and no A2A SDK. Milen Kovachev's point was that A2A 1.0 now has the extension points (custom `AgentInterface.protocolBinding`, pluggable client transports) to make a Kafka binding possible with a compliant client. This project tests that claim against the current SDK rather than the old envelopes.
+The original POC ([`instaclustr/code-samples/AI/A2A/a2a-kafka`](https://github.com/instaclustr/code-samples/tree/main/AI/A2A/a2a-kafka)) used hand-rolled, pre-1.0 message shapes (`message/send`) and no A2A SDK. A2A 1.0 now has the extension points (custom `AgentInterface.protocolBinding`, pluggable client transports) to make a Kafka binding possible with a compliant client. This project tests that claim against the current SDK rather than the old envelopes.
 
 ---
 
